@@ -1,0 +1,17 @@
+{
+  "blind_audit_summary": "Mixes binary value-of-information stopping equations with language-model quantization Pareto-knee and token-cost constants; NaN certifies pass; premature 6-decimal rounding breaks dynamic-programming dominance; ZeroDivisionError on valid domain inputs; one-at-a-time midpoint sensitivity misses parameter interactions.",
+  "de_morgan_context_note": "After removing model-quantization functions and fixing finiteness, rounding, and domain validation, the underlying binary expected-value-of-information and stopping equations apply to workflow costing where accuracy-cost curves are empirically validated.",
+  "failed_gates": [
+    "G1",
+    "G2",
+    "G3",
+    "G4"
+  ],
+  "id": "centaur_pke_costing_gate",
+  "mark": "[x]",
+  "scope_note": "Failed or remained inside the uncertainty floor in this specific tested context (1x). This does not prove universal impossibility: a different context or decomposed factor may succeed (De Morgan: not(A and B) = not(A) or not(B)), which cannot be known from here.",
+  "source_file": "centaur_toolkit/pke_costing_gate.py",
+  "source_repo": "https://github.com/Atlas3DSS/centaur-toolkit",
+  "tested_context": "Domain-agnostic PVF and information toolkit pre-release blind audit (G1..G4)",
+  "x_count": 1
+}

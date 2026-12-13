@@ -1,0 +1,17 @@
+{
+  "blind_audit_summary": "Hardcoded language-model inference, GPU power, speculative decoding, and single-study KL-divergence ceiling constants (0.000685 nats), internal contradiction between claimed 90%/80% ceilings and its own survival curves, negative-count validity fabrication, and NaN/Inf fail-open.",
+  "de_morgan_context_note": "After fixing input validation and ceiling calibration consistency, applies only to a hardware-specific language-model inference energy and fixed-horizon greedy quantization benchmark.",
+  "failed_gates": [
+    "G1",
+    "G2",
+    "G3",
+    "G4"
+  ],
+  "id": "centaur_standard_candle_energy",
+  "mark": "[x]",
+  "scope_note": "Failed or remained inside the uncertainty floor in this specific tested context (1x). This does not prove universal impossibility: a different context or decomposed factor may succeed (De Morgan: not(A and B) = not(A) or not(B)), which cannot be known from here.",
+  "source_file": "centaur_toolkit/standard_candle_energy.py",
+  "source_repo": "https://github.com/Atlas3DSS/centaur-toolkit",
+  "tested_context": "Domain-agnostic PVF and information toolkit pre-release blind audit (G1..G4)",
+  "x_count": 1
+}

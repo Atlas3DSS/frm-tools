@@ -1,0 +1,16 @@
+{
+  "blind_audit_summary": "Path traversal and symlink escape in manifest and checksum verification; sub-second timestamp truncation and infinite clock-skew chronology bypass; naive UTC coercion; contradictory empty-manifest status; no external manifest anchor parameter.",
+  "de_morgan_context_note": "Usable as a cooperative accidental-drift manifest helper (or with external git/timestamp-authority anchoring) after fixing path traversal, chronology precision, and fail-closed JSON parsing.",
+  "failed_gates": [
+    "G2",
+    "G3",
+    "G4"
+  ],
+  "id": "centaur_seal_prereg",
+  "mark": "[x]",
+  "scope_note": "Failed or remained inside the uncertainty floor in this specific tested context (1x). This does not prove universal impossibility: a different context or decomposed factor may succeed (De Morgan: not(A and B) = not(A) or not(B)), which cannot be known from here.",
+  "source_file": "centaur_toolkit/seal_prereg.py",
+  "source_repo": "https://github.com/Atlas3DSS/centaur-toolkit",
+  "tested_context": "Domain-agnostic PVF and information toolkit pre-release blind audit (G1..G4)",
+  "x_count": 1
+}

@@ -1,0 +1,17 @@
+{
+  "blind_audit_summary": "Invalid Efron bootstrap on Good-Turing singleton fraction (point estimate 1.0 falls outside its own 95% confidence interval [0.28, 0.46]); NaN fail-open across three diagnostic tripwires; Cohen's kappa returns >1.0 on non-binary input; arbitrary Python code execution via exec_module documented as read-only.",
+  "de_morgan_context_note": "Usable as an informal exploratory diagnostic screen on pre-cleaned finite inputs only after discarding the singleton bootstrap/Wilson intervals, fixing NaN handling, and removing dynamic exec_module delegation.",
+  "failed_gates": [
+    "G1",
+    "G2",
+    "G3",
+    "G4"
+  ],
+  "id": "centaur_radar_wrapper",
+  "mark": "[x]",
+  "scope_note": "Failed or remained inside the uncertainty floor in this specific tested context (1x). This does not prove universal impossibility: a different context or decomposed factor may succeed (De Morgan: not(A and B) = not(A) or not(B)), which cannot be known from here.",
+  "source_file": "centaur_toolkit/radar_wrapper.py",
+  "source_repo": "https://github.com/Atlas3DSS/centaur-toolkit",
+  "tested_context": "Domain-agnostic PVF and information toolkit pre-release blind audit (G1..G4)",
+  "x_count": 1
+}
