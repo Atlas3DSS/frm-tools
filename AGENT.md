@@ -5,7 +5,7 @@ Authoritative files in this release:
 - [frm_ratchet.py](frm_ratchet.py) and [test_frm_ratchet_v02.py](test_frm_ratchet_v02.py)
 - [frm_experiment_gate.py](frm_experiment_gate.py) and [test_frm_experiment_gate.py](test_frm_experiment_gate.py)
 - [frm_review_budget.py](frm_review_budget.py) and [test_frm_review_budget.py](test_frm_review_budget.py)
-- [README.md](README.md), [CENTAUR.md](CENTAUR.md), [LICENSE](LICENSE), and [SHA256SUMS.txt](SHA256SUMS.txt)
+- [README.md](README.md), [CENTAUR.md](CENTAUR.md), [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md), [LICENSE](LICENSE), and [SHA256SUMS.txt](SHA256SUMS.txt)
 
 ## 1. Runtime and Determinism Contract
 

@@ -1,5 +1,7 @@
 # FRM Tools
 
+> **Credit first ([ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)):** Every deterministic gate, statistical bound, and parser check in this repository builds on work shared in the open by independent builders, statisticians, and computer scientists — thank you for putting your work where it can be checked and reused.
+
 Domain-agnostic, zero-dependency Python tools for deterministic, fail-closed experiment gating, statistical evaluation, and attention-budgeted technical review (release `v0.2`).
 
 ## Included Tools
