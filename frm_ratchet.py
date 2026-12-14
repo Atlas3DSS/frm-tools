@@ -1,1671 +1,1412 @@
 #!/usr/bin/env python3
-"""FRM Tools — Falsifiable Research Methodology: Finite-Sample Falsification Ratchet & Two-Bucket Publisher.
+"""FRM Ratchet v0.2 — Deterministic, Fail-Closed Falsification Ratchet & Atomic Generation Store.
 
-Domain-agnostic, zero-dependency Python 3.10+ toolkit for iterative empirical testing under
-finite sample and attention budgets:
-  - Exact two-sided discrete binomial McNemar p-value on paired discordant outcomes (McNemar 1947),
-    exact rational arithmetic up to 2,000 discordant pairs, cancellation-free Stirling/KL log-space
-    recurrence in O(1) memory for 2,001..10^7, and O(1) continuity-corrected normal tail above 10^7.
-  - Exact conservative 3-fold Union-Bound alpha-spending (`FOLD_ALPHA_BUDGET = {1: 0.001, 2: 0.014,
-    3: 0.035}`, sum = 0.050) combined with step-down Holm-Bonferroni (Holm 1979) across the full
-    pre-registered candidate family `m_total` (fixed-schedule arms only; optionally-stopped peek arms
-    never enter fixed-schedule Holm step-down).
-  - Russo-Zou mutual-information adaptive bias floor (Russo & Zou 2020) using paired-difference
-    range width W = 2.0 (D_i in {-1, 0, +1}, floor = sqrt(2 * ln(2)) * sqrt(b / n)) by default,
-    with opt-in `shared_fixed_control=True` (W = 1.0, floor = sqrt(ln(2) / 2) * sqrt(b / n))
-    strictly when all arms compare against one fixed baseline on the same fixed dataset. Worst-case
-    paired sampling SE is always 1.0 / sqrt(n).
-  - Log-space directional predictable fractional-Kelly (<= 0.5 f*) betting e-process for anytime-valid
-    unscheduled peeking (Ville 1939; Kelly 1956; Shafer 2021; Waudby-Smith & Ramdas 2024).
-  - Blind SHA-256 pre-registration lock (`prereg`), atomic symlink-safe zero-discretion two-bucket
-    publishing (`publish` -> `survived/` vs `context_failed_1x/` stamped `[x]` `1x`), and fail-closed
-    full-bundle verification (`verify-bundle`).
+Pure Python 3.12 stdlib, zero external dependencies. Guarantees:
+  - Dual non-conflatable trust scopes: `local_integrity_only` (standalone offline) vs
+    `externally_anchored` (verified ADMIT -> FREEZE -> ACQUIRE -> RELEASE* -> PUBLISH chain).
+  - Exact integer rational two-sided McNemar tails (d <= 10_000, configurable cap) with exact
+    rational Holm-Bonferroni comparisons (never binary64), plus formally outward-rounded
+    Robbins/Stirling certified intervals [p_lo, p_hi] above the cap (never rejects straddling
+    intervals, never underflows to 0).
+  - Unit-level paired provenance, cluster-repeat rejection, verified shared-control parity,
+    mandatory measured invariants with evidence digests, pinned scorer/model digests, predeclared
+    release-alphabet accounting, witnessed sequential e-process (exact/certified lower-bound wealth),
+    constant-size selector releases, strict byte/depth/record/float/surrogate guards, FIFO-safe
+    non-blocking IO, path-traversal/symlink rejection, and atomic generation commits.
 """
 from __future__ import annotations
 
-import argparse
+import argparse, decimal, fcntl, hashlib, hmac, json, math, os, re, secrets, stat
+from collections import Counter
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from fractions import Fraction
-import hashlib
-import json
-import math
-import os
 from pathlib import Path
-import re
-import secrets
-from typing import Any
+from typing import Any, Iterator, Literal, Protocol
+
+SCHEMA_PLAN, SCHEMA_BATCH, SCHEMA_RESULT, SCHEMA_BUNDLE = "frm/plan/4", "frm/batch/4", "frm/family_result/4", "frm/bundle/4"
+SCHEMA_RECEIPT, SCHEMA_RELEASE, SCHEMA_CHECKPOINT = "frm/witness_receipt/4", "frm/release/4", "frm/registry_checkpoint/4"
+TRUST_LOCAL, TRUST_ANCHORED, DEFAULT_DOMAIN = "local_integrity_only", "externally_anchored", "frm.ratchet.v0.2"
+DEFAULT_EXACT_CAP, MAX_EXACT_CAP, MIN_CONFIRM_UNITS = 10_000, 10_000, 500
+MAX_JSON_BYTES, MAX_NESTING_DEPTH, MAX_RECORDS, MAX_STRING_LEN = 16 * 1024 * 1024, 32, 500_000, 4096
+MAX_RELEASE_COUNT, MAX_SAFE_INT = 10_000, 10**15
+
+_ID_RE, _ARM_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z"), re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+_SHA_RE, _UTC_RE, _GEN_RE = re.compile(r"\A[0-9a-f]{64}\Z"), re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z"), re.compile(r"\Agen_\d{4,}\Z")
+_STAGING_RE, _CUR_TMP_RE = re.compile(r"\A\.staging_\d+_[0-9a-f]{16}\Z"), re.compile(r"\A\.CURRENT\.tmp\.\d+\.[0-9a-f]{16}\Z")
+_ZERO_SHA = "0" * 64
+_O_NOFOLLOW, _O_DIR, _O_CLOEXEC, _O_NONBLOCK = getattr(os, "O_NOFOLLOW", 0), getattr(os, "O_DIRECTORY", 0), getattr(os, "O_CLOEXEC", 0), getattr(os, "O_NONBLOCK", 0)
+
+_D = decimal.Decimal
+# Certified 50-digit outward bounds verified against 80-digit AGM/Decimal calculation
+_LN2_LO, _LN2_HI = _D("0.69314718055994530941723212145817656807550013436025"), _D("0.69314718055994530941723212145817656807550013436026")
+_HLN2PI_LO, _HLN2PI_HI = _D("0.91893853320467274178032973640561763986139747363778"), _D("0.91893853320467274178032973640561763986139747363779")
+_LN10_LO, _LN10_HI, _DEC_PAD = _D("2.30258509299404568401799145468436420760110148862877"), _D("2.30258509299404568401799145468436420760110148862878"), _D("1e-45")
+
+_K = {
+    "plan": frozenset({"schema", "study_id", "family_id", "attempt_id", "arms", "control_id", "protocol_sha256", "model_sha256_by_arm", "scorer_sha256", "design", "looks", "release_policy", "invariants", "confirm_slot"}),
+    "design": frozenset({"unit_kind", "sampling_frame_sha256", "acquisition_policy_sha256", "cluster_policy", "weighting", "shared_control"}),
+    "design_opt": frozenset({"exact_mcnemar_cap", "beyond_exact_policy", "expected_unit_ids"}),
+    "look": frozenset({"look_id", "arms", "method", "expected_n", "order", "alpha_num", "alpha_den", "peek_policy", "fresh_draw"}),
+    "rp": frozenset({"alphabets", "schedule", "extra_selection_choices"}),
+    "inv": frozenset({"max_side_effect_drift", "max_null_toggle_diff", "min_pos_neg_ratio", "gate_on_pos_neg_ratio", "extra_invariants"}),
+    "cs": frozenset({"enabled", "min_independent_units", "max_alpha_num", "max_alpha_den"}),
+    "batch": frozenset({"schema", "study_id", "attempt_id", "look_id", "plan_sha256", "scorer_sha256", "model_sha256_by_arm", "peek_mode", "acquisition_receipt", "pairs", "invariant_measurements"}),
+    "pair": frozenset({"arm_id", "unit_id", "cluster_id", "acquisition_seq", "control", "treated"}),
+    "meas": frozenset({"arm_id", "metric_id", "value", "evidence_sha256"}),
+    "receipt": frozenset({"schema", "domain", "study_id", "attempt_id", "event_type", "subject_sha256", "prev_receipt_sha256", "sequence", "witnessed_utc", "signer_id", "signature"}),
+    "cp": frozenset({"schema", "domain", "study_id", "latest_sequence", "receipt_count", "head_receipt_sha256", "attempt_ids", "witnessed_utc", "signer_id", "signature"}),
+    "manifest": frozenset({"schema", "study_id", "family_id", "attempt_id", "look_id", "plan_sha256", "batch_sha256", "acquisition_sha256", "trust_scope", "survived_ids", "context_failed_1x_ids", "qa_non_confirmatory_ids", "file_sha256"}),
+    "release": frozenset({"schema", "study_id", "attempt_id", "look_id", "alphabet_id", "symbol"}),
+}
+_VALID_EVENTS = frozenset({"ADMIT", "FREEZE", "ACQUIRE", "RELEASE", "PUBLISH", "CANCEL", "FAIL"})
 
 
-# Exact Union-Bound conservative OBF-shaped 3-fold alpha budget:
-# 0.001 + 0.014 + 0.035 = 0.050 EXACTLY.
-# Guarantees two-sided FWER <= 0.050 for ANY m_total >= 1 arms, ANY sample sizes n_1, n_2, n_3,
-# and ANY fold dependence (cumulative, overlapping, or disjoint).
-FOLD_ALPHA_BUDGET = {1: 0.001, 2: 0.014, 3: 0.035}
-FRESH_DRAW_ALPHA = 0.05
+# ---- Exceptions & Wire Validation ----
 
-CONTEXT_FAILED_1X_NOTE = (
-    "Failed or remained inside the uncertainty floor in this specific tested context (1x). "
-    "This does not prove universal impossibility: a different context or decomposed factor "
-    "may succeed (De Morgan: not(A and B) = not(A) or not(B)), which cannot be known from here."
-)
-SURVIVED_SCOPE_NOTE = (
-    "Cleared all hard invariants, exact step-down alpha-spending/Holm (or anytime e-process), "
-    "and Russo-Zou floor in this tested context."
-)
+class FRMError(ValueError):
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code, self.detail = code, detail
+    def to_record(self) -> dict[str, Any]:
+        return {"error": True, "code": self.code, "detail": self.detail}
 
-_CANDIDATE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
-_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-_UTC_ISO_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
-_ALLOWED_BATCH_KEYS = frozenset({"fold", "fresh_draw", "shared_fixed_control", "candidates"})
-_ALLOWED_CANDIDATE_KEYS = frozenset({
-    "id", "context", "n", "pos_flips", "neg_flips", "fold", "bits_leaked",
-    "side_effect_drift", "max_side_effect_drift", "null_toggle_diff",
-    "min_pos_neg_ratio", "unscheduled_peek", "unscheduled_outcomes",
-})
-_EXPECTED_PREREG_KEYS = frozenset({
-    "schema", "frozen_utc", "title", "control_baseline", "max_side_effect_drift",
-    "max_folds", "zero_discretion_publish", "failed_bucket_mark", "pass_criterion",
-    "fail_criterion", "arms", "pre_registered_mechanistic_strata", "artifact_sha256_pins",
-})
-_MIN_SAFE_PROB = 1e-12
-_MAX_SAFE_INT = 10**15
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+RatchetError = FRMError  # Alias for callers referencing RatchetError
+class SchemaError(FRMError): pass
+class ProvenanceError(FRMError): pass
+class RegistryError(FRMError): pass
+class FileSecurityError(FRMError): pass
+class BudgetError(FRMError): pass
 
+def sha256_bytes(data: bytes) -> str: return hashlib.sha256(data).hexdigest()
+def canonical_json_bytes(obj: Any) -> bytes: return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
 
-def _reject_non_rfc_json_constant(token: str) -> Any:
-    raise ValueError(f"Non-standard JSON constant forbidden: {token!r}.")
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def _reject_const(tok: str) -> Any: raise SchemaError("NON_RFC_JSON_CONSTANT", repr(tok))
+def _reject_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
-        if k in out:
-            raise ValueError(f"Duplicate JSON object key forbidden: {k!r}.")
+        if k in out: raise SchemaError("DUPLICATE_JSON_KEY", repr(k))
         out[k] = v
     return out
 
-
-def _strict_json_loads(raw_text: str) -> Any:
-    return json.loads(
-        raw_text,
-        parse_constant=_reject_non_rfc_json_constant,
-        object_pairs_hook=_reject_duplicate_json_keys,
-    )
-
-
-def _strict_json_equal(a: Any, b: Any) -> bool:
-    """Deep JSON equality enforcing exact Python types (prevents True == 1 / False == 0 confusion)."""
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, dict):
-        if a.keys() != b.keys():
-            return False
-        return all(_strict_json_equal(a[k], b[k]) for k in a)
-    if isinstance(a, list):
-        if len(a) != len(b):
-            return False
-        return all(_strict_json_equal(x, y) for x, y in zip(a, b))
-    if isinstance(a, float):
-        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
-    return a == b
-
-
-def _require_finite(name: str, val: Any) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"{name} must be a finite number (not bool/str), got {val!r}.")
-    try:
-        fval = float(val)
-    except OverflowError as exc:
-        raise ValueError(f"{name} overflows float64: {val!r}.") from exc
-    if not math.isfinite(fval):
-        raise ValueError(f"{name} must be finite, got {val!r}.")
-    return 0.0 if fval == 0.0 else fval
-
-
-def _require_int(name: str, val: Any, *, max_abs: int = _MAX_SAFE_INT) -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"{name} must be an integer, got {val!r}.")
-    if abs(val) > max_abs:
-        raise ValueError(f"{name} ({val}) exceeds supported safe integer cap {max_abs}.")
-    return val
-
-
-def _require_bool(name: str, val: Any) -> bool:
-    if not isinstance(val, bool):
-        raise ValueError(f"{name} must be a strict boolean (True/False), got {val!r}.")
-    return val
-
-
-def _require_nonempty_str(name: str, val: Any) -> str:
-    if not isinstance(val, str) or not val.strip():
-        raise ValueError(f"{name} must be a non-empty string.")
-    return val.strip()
-
-
-def _safe_candidate_id(raw_id: Any) -> str:
-    if not isinstance(raw_id, str) or not _CANDIDATE_ID_RE.match(raw_id):
-        raise ValueError(
-            f"Invalid candidate id {raw_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$."
-        )
-    return raw_id
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _escape_md_cell(text: Any) -> str:
-    s = str(text)
-    s = s.replace("\r", " ").replace("\n", " ")
-    for old, new in (
-        ("\\", "\\\\"),
-        ("|", "\\|"),
-        ("<", "&lt;"),
-        (">", "&gt;"),
-        ("`", "\\`"),
-        ("[", "\\["),
-        ("]", "\\]"),
-        ("(", "\\("),
-        (")", "\\)"),
-    ):
-        s = s.replace(old, new)
-    return s.strip()
-
-
-def _log_binom_half_pmf(n_d: int, k: int) -> float:
-    """Cancellation-free log(C(n_d, k) * 2^(-n_d)) using exact KL deviance + Stirling series."""
-    if k == 0 or k == n_d:
-        return -n_d * math.log(2.0)
-    if k < 50 or (n_d - k) < 50:
-        return math.lgamma(n_d + 1) - math.lgamma(k + 1) - math.lgamma(n_d - k + 1) - n_d * math.log(2.0)
-    u = (n_d - 2 * k) / n_d
-    if abs(u) < 1e-4:
-        u2 = u * u
-        kl = u2 * (0.5 + u2 * (1.0 / 12.0 + u2 * (1.0 / 30.0 + u2 / 56.0)))
-    else:
-        p = k / n_d
-        q = (n_d - k) / n_d
-        kl = p * math.log1p(-u) + q * math.log1p(u)
-
-    def _stirling_rem(x: float) -> float:
-        inv = 1.0 / x
-        return inv * (1.0 / 12.0 - (inv * inv) / 360.0)
-
-    p = k / n_d
-    q = (n_d - k) / n_d
-    stirling_term = -0.5 * math.log(2.0 * math.pi * n_d * p * q)
-    rem = _stirling_rem(float(n_d)) - _stirling_rem(float(k)) - _stirling_rem(float(n_d - k))
-    return -n_d * kl + stirling_term + rem
-
-
-def exact_mcnemar_p(pos_flips: int, neg_flips: int) -> float:
-    """Exact discrete two-sided binomial McNemar p-value (McNemar 1947).
-
-    Uses exact rational arithmetic (Fraction) for n_d <= 2000, cancellation-free Stirling/KL
-    log-space recurrence in O(1) memory for 2000 < n_d <= 10^7, and O(1) continuity-corrected
-    normal tail for 10^7 < n_d <= 10^15.
-    """
-    pos_flips = _require_int("pos_flips", pos_flips)
-    neg_flips = _require_int("neg_flips", neg_flips)
-    if pos_flips < 0 or neg_flips < 0:
-        raise ValueError("Flip counts must be non-negative.")
-    n_d = pos_flips + neg_flips
-    if n_d > _MAX_SAFE_INT:
-        raise ValueError(f"Discordant count n_d={n_d} exceeds supported safe integer cap {_MAX_SAFE_INT}.")
-    if n_d == 0 or abs(pos_flips - neg_flips) <= 1:
-        return 1.0
-
-    k = min(pos_flips, neg_flips)
-    if n_d <= 2000:
-        num = sum(math.comb(n_d, i) for i in range(k + 1))
-        return min(1.0, float(Fraction(2 * num, 1 << n_d)))
-
-    if n_d > 10**7:
-        z = (abs(pos_flips - neg_flips) - 1.0) / math.sqrt(float(n_d))
-        if z <= 0.0:
-            return 1.0
-        return min(1.0, math.erfc(z / math.sqrt(2.0)))
-
-    log_pk = _log_binom_half_pmf(n_d, k)
-    if math.log(2.0) + log_pk + math.log(n_d) < -750.0:
-        return 0.0
-
-    ratio = 1.0
-    ratio_sum = 1.0
-    for i in range(k, 0, -1):
-        ratio *= i / (n_d - i + 1)
-        ratio_sum += ratio
-        if ratio < 1e-18 * ratio_sum:
-            break
-
-    log_p = math.log(2.0) + log_pk + math.log(ratio_sum)
-    if log_p >= 0.0:
-        return 1.0
-    if log_p < -745.1332191019412:
-        return 0.0
-    return min(1.0, math.exp(log_p))
-
-
-def russo_zou_bias_floor(
-    n: int,
-    bits_leaked: float,
-    *,
-    shared_fixed_control: bool = False,
-) -> float:
-    """Russo-Zou upper bound on expected adaptive selection bias (Russo & Zou 2020).
-
-    - Default (`shared_fixed_control=False`): paired differences D_i = X_treat - X_ctrl in {-1, 0, +1}
-      have range width W = 2.0 -> Hoeffding sigma^2 = 1/n -> floor = sqrt(2 * ln(2)) * sqrt(b / n).
-    - Opt-in (`shared_fixed_control=True`): valid ONLY when all candidate arms share one strictly
-      fixed control on the same fixed dataset (independent of arm selection), so expected control
-      error cancels and adaptive range is [0, 1] (W = 1.0) -> floor = sqrt(ln(2) / 2) * sqrt(b / n).
-    """
-    n = _require_int("n", n)
-    b = _require_finite("bits_leaked", bits_leaked)
-    shared = _require_bool("shared_fixed_control", shared_fixed_control)
-    if n <= 0:
-        raise ValueError("n must be positive.")
-    if b < 0.0:
-        raise ValueError("bits_leaked must be non-negative.")
-    if b == 0.0:
-        return 0.0
-    # Compute sqrt(b / n) first to avoid intermediate float64 overflow at large b (e.g. 1e308)
-    scale = math.sqrt(math.log(2.0) / 2.0) if shared else math.sqrt(2.0 * math.log(2.0))
-    return scale * math.sqrt(b / float(n))
-
-
-def holm_bonferroni(
-    pvals: dict[str, float],
-    alpha: float = 0.05,
-    *,
-    family_size: int | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Exact step-down Holm-Bonferroni FWER control (Holm 1979) with optional fixed family_size >= len(pvals)."""
-    alpha = _require_finite("alpha", alpha)
-    if not (0.0 < alpha < 1.0):
-        raise ValueError("alpha must lie strictly in (0, 1).")
-    if not isinstance(pvals, dict):
-        raise ValueError("pvals must be a dict.")
-
-    if family_size is not None:
-        m = _require_int("family_size", family_size)
-        if m < len(pvals) or m < 0:
-            raise ValueError(f"family_size ({m}) must be >= len(pvals) ({len(pvals)}) and non-negative.")
-    else:
-        m = len(pvals)
-
-    if not pvals:
-        return {}
-
-    validated: list[tuple[str, float]] = []
-    seen_keys: set[str] = set()
-    for name, pv in pvals.items():
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"pvals key must be a non-empty string, got {name!r}.")
-        if name in seen_keys:
-            raise ValueError(f"Duplicate pvals key: {name!r}.")
-        seen_keys.add(name)
-        fpv = _require_finite(f"pvals[{name!r}]", pv)
-        if not (0.0 <= fpv <= 1.0):
-            raise ValueError(f"p-value for {name!r} must lie in [0, 1], got {pv!r}.")
-        validated.append((name, fpv))
-
-    ordered = sorted(validated, key=lambda kv: (kv[1], kv[0]))
-    out: dict[str, dict[str, Any]] = {}
-    still_rejecting = True
-    for rank, (name, pv) in enumerate(ordered):
-        thresh = alpha / (m - rank)
-        sig = still_rejecting and (pv <= thresh)
-        if not sig:
-            still_rejecting = False
-        out[name] = {
-            "p_exact": pv,
-            "holm_cutoff": thresh,
-            "significant": bool(sig),
-        }
-    return out
-
-
-def fractional_kelly_betting_evalue(
-    outcomes: list[int],
-    null_p0: float = 0.5,
-    kelly_fraction: float = 0.5,
-    *,
-    alpha: float = 0.05,
-    two_sided_split: bool = True,
-) -> dict[str, Any]:
-    """Log-space directional predictable fractional-Kelly (<= 0.5 f*) betting e-process under H0: E[X] <= p0.
-
-    - Strictly predictable (F_{t-1}-measurable) Laplace-smoothed edge estimate `p_hat` betting on
-      the upper tail `E[X] > null_p0`.
-    - Computed in log-space so arbitrarily long streaks never overflow float64 or JSON.
-    - Default `two_sided_split=True` applies a conservative Bonferroni half-split (`alpha / 2`,
-      requiring `E_t >= 2 / alpha`, i.e., 40.0 at `alpha = 0.05`) so the directional upper-tail bet
-      stays FWER-aligned with two-sided paired testing.
-    """
-    null_p0 = _require_finite("null_p0", null_p0)
-    kelly_fraction = _require_finite("kelly_fraction", kelly_fraction)
-    alpha = _require_finite("alpha", alpha)
-    two_sided_split = _require_bool("two_sided_split", two_sided_split)
-    if not (_MIN_SAFE_PROB <= null_p0 <= 1.0 - _MIN_SAFE_PROB):
-        raise ValueError(f"null_p0 must lie in [{_MIN_SAFE_PROB}, {1.0 - _MIN_SAFE_PROB}].")
-    if not (0.0 < kelly_fraction <= 0.5):
-        raise ValueError("kelly_fraction must lie in (0, 0.5] for finite-sample ruin protection.")
-    if not (_MIN_SAFE_PROB <= alpha < 1.0):
-        raise ValueError(f"alpha must lie in [{_MIN_SAFE_PROB}, 1.0).")
-    if not isinstance(outcomes, list):
-        raise ValueError("outcomes must be a list of strict integers 0 or 1.")
-
-    log_wealth = 0.0
-    max_log_wealth = 0.0
-    s_prev = 0
-    for t, x in enumerate(outcomes):
-        if isinstance(x, bool) or not isinstance(x, int) or x not in (0, 1):
-            raise ValueError(f"outcomes[{t}] must be strict integer 0 or 1, got {x!r}.")
-        p_hat = (s_prev + 2.0 * null_p0) / (t + 2.0)
-        edge = max(0.0, p_hat - null_p0)
-        f_star = edge / (null_p0 * (1.0 - null_p0))
-        lam = min(0.95 / null_p0, kelly_fraction * f_star)
-        step_delta = lam * (x - null_p0)
-        log_wealth += math.log1p(step_delta)
-        if log_wealth > max_log_wealth:
-            max_log_wealth = log_wealth
-        s_prev += x
-
-    threshold_e = (2.0 / alpha) if two_sided_split else (1.0 / alpha)
-    log_threshold = math.log(threshold_e)
-    rejects = max_log_wealth >= log_threshold
-    ln10 = math.log(10.0)
-    log10_final = round(log_wealth / ln10, 6)
-    log10_max = round(max_log_wealth / ln10, 6)
-
-    def _safe_exp(lv: float) -> float | None:
-        return math.exp(lv) if lv <= 690.0 else None
-
-    return {
-        "n": len(outcomes),
-        "alpha": alpha,
-        "two_sided_split": two_sided_split,
-        "direction": "upper_tail_E_X_gt_p0",
-        "rejection_e_threshold": threshold_e,
-        "log10_final_e": 0.0 if log10_final == 0.0 else log10_final,
-        "max_log10_e": 0.0 if log10_max == 0.0 else log10_max,
-        "final_e_value": _safe_exp(log_wealth),
-        "max_e_value": _safe_exp(max_log_wealth),
-        "rejects_null": bool(rejects),
-        "kelly_fraction": kelly_fraction,
-    }
-
-
-def evaluate_ratchet(
-    n: int,
-    pos_flips: int,
-    neg_flips: int,
-    *,
-    fold: int = 1,
-    m_total_arms: int = 1,
-    bits_leaked: float | None = None,
-    shared_fixed_control: bool = False,
-    fresh_draw: bool = False,
-    side_effect_drift: float = 0.0,
-    max_side_effect_drift: float = 0.05,
-    null_toggle_diff: float = 0.0,
-    min_pos_neg_ratio: float = 1.5,
-    unscheduled_peek: bool = False,
-    unscheduled_outcomes: list[int] | None = None,
-    holm_cutoff_override: float | None = None,
-    holm_sig_override: bool | None = None,
-) -> dict[str, Any]:
-    """Evaluate a bounded paired binary test against all FRM finite-sample and invariant gates.
-
-    - `PASS_CONFIRMED` requires `fresh_draw=True`, `bits_charged == 0.0`, `m_total_arms == 1`, `n >= 500`,
-      `unscheduled_peek=False`, and passing all hard invariants + exact McNemar at `FRESH_DRAW_ALPHA = 0.05`.
-    - Adaptive folds (`fresh_draw=False`) can at most earn `PASS_SCREEN` (never `PASS_CONFIRMED`), using
-      exact Union-Bound alpha budget `FOLD_ALPHA_BUDGET[fold]` + Holm-Bonferroni over `m_total_arms`
-      and the Russo-Zou bias floor.
-    - Worst-case paired sampling SE is always `1.0 / sqrt(n)` regardless of `shared_fixed_control`.
-    """
-    n = _require_int("n", n)
-    pos_flips = _require_int("pos_flips", pos_flips)
-    neg_flips = _require_int("neg_flips", neg_flips)
-    fold = _require_int("fold", fold)
-    m_total_arms = _require_int("m_total_arms", m_total_arms)
-    shared = _require_bool("shared_fixed_control", shared_fixed_control)
-    fresh = _require_bool("fresh_draw", fresh_draw)
-    unscheduled = _require_bool("unscheduled_peek", unscheduled_peek)
-    side_effect_drift = _require_finite("side_effect_drift", side_effect_drift)
-    max_side_effect_drift = _require_finite("max_side_effect_drift", max_side_effect_drift)
-    null_toggle_diff = _require_finite("null_toggle_diff", null_toggle_diff)
-    min_ratio = _require_finite("min_pos_neg_ratio", min_pos_neg_ratio)
-
-    if fold not in (1, 2, 3):
-        raise ValueError("Hard fold cap violated: fold must be in {1, 2, 3}.")
-    if n <= 0:
-        raise ValueError("n must be positive.")
-    if pos_flips < 0 or neg_flips < 0:
-        raise ValueError("Flip counts must be non-negative.")
-    if pos_flips + neg_flips > n:
-        raise ValueError(f"Discordant flips ({pos_flips} + {neg_flips}) cannot exceed n ({n}).")
-    if m_total_arms < 1:
-        raise ValueError("m_total_arms must be >= 1.")
-    if max_side_effect_drift < 0.0:
-        raise ValueError("max_side_effect_drift must be non-negative.")
-    if min_ratio < 0.0:
-        raise ValueError("min_pos_neg_ratio must be non-negative.")
-    if (not unscheduled) and (unscheduled_outcomes is not None):
-        raise ValueError("unscheduled_outcomes may only be supplied when unscheduled_peek=True.")
-
-    if fresh:
-        if m_total_arms != 1:
-            raise ValueError("0-bit fresh_draw confirmation requires m_total_arms == 1.")
-        if bits_leaked is not None and _require_finite("bits_leaked", bits_leaked) != 0.0:
-            raise ValueError("0-bit fresh_draw confirmation requires bits_leaked == 0.0.")
-        b = 0.0
-    else:
-        min_bits = float(fold) + math.log2(m_total_arms)
-        if bits_leaked is None:
-            b = min_bits
-        else:
-            req_b = _require_finite("bits_leaked", bits_leaked)
-            if req_b < 0.0:
-                raise ValueError("bits_leaked must be non-negative.")
-            if req_b < min_bits:
-                raise ValueError(
-                    f"bits_leaked ({req_b}) cannot be lower than minimum fold+arm leakage ({min_bits:.4f}) "
-                    "unless fresh_draw=True."
-                )
-            b = req_b
-
-    delta = (pos_flips - neg_flips) / float(n)
-    p_exact = exact_mcnemar_p(pos_flips, neg_flips)
-    base_alpha = FRESH_DRAW_ALPHA if fresh else FOLD_ALPHA_BUDGET[fold]
-    per_arm_bonf_alpha = base_alpha / float(m_total_arms)
-
-    if unscheduled:
-        if holm_cutoff_override is not None or holm_sig_override is not None:
-            raise ValueError("Fixed-schedule Holm overrides are forbidden when unscheduled_peek=True.")
-        alpha_cutoff = per_arm_bonf_alpha
-        clears_p = False
-    else:
-        if holm_cutoff_override is not None:
-            alpha_cutoff = _require_finite("holm_cutoff_override", holm_cutoff_override)
-            if not (0.0 < alpha_cutoff <= base_alpha + 1e-15):
-                raise ValueError(f"holm_cutoff_override ({alpha_cutoff}) must lie in (0, {base_alpha}].")
-        else:
-            alpha_cutoff = per_arm_bonf_alpha
-
-        if holm_sig_override is not None:
-            clears_p = _require_bool("holm_sig_override", holm_sig_override)
-            if clears_p and p_exact > alpha_cutoff:
-                raise ValueError(
-                    f"Inconsistent holm_sig_override=True when exact_mcnemar_p ({p_exact}) > alpha_cutoff ({alpha_cutoff})."
-                )
-        else:
-            clears_p = p_exact <= alpha_cutoff
-
-    rz_floor = russo_zou_bias_floor(n, b, shared_fixed_control=shared)
-    worst_paired_se = 1.0 / math.sqrt(float(n))
-    n_discordant = pos_flips + neg_flips
-
-    hard_fails: list[str] = []
-    warnings: list[str] = []
-    if abs(side_effect_drift) > max_side_effect_drift:
-        hard_fails.append(f"TWO_SIDED_INVARIANT_DRIFT: |drift|={abs(side_effect_drift):.6f} > {max_side_effect_drift:.6f}")
-    if abs(null_toggle_diff) > 0.0:
-        hard_fails.append(f"NULL_TOGGLE_NOT_EXACT: diff={null_toggle_diff}")
-    if delta <= 0.0:
-        hard_fails.append(f"NON_POSITIVE_NET_DELTA: pos_flips={pos_flips} <= neg_flips={neg_flips} (delta={delta:+.6f})")
-    if neg_flips > 0 and min_ratio > 0.0 and (pos_flips / neg_flips) < min_ratio:
-        warnings.append(
-            f"HIGH_NEGATIVE_FLIP_RATIO: pos/neg={pos_flips / neg_flips:.3f} < {min_ratio:.3f} "
-            f"(pos_flips={pos_flips}, neg_flips={neg_flips})"
-        )
-    if n < 500:
-        warnings.append(
-            f"SMALL_N_TYPE_M_WARNING: n={n} < 500 (worst paired SE={worst_paired_se:.4f}); discount observed magnitude "
-            "against Type-M exaggeration until confirmed on a 0-bit fresh draw n>=500 (Gelman & Carlin 2014)."
-        )
-    if n_discordant < 500:
-        warnings.append(
-            f"SMALL_EVENT_COUNT_WARNING: discordant_events={n_discordant} < 500; early-stopped or small-event "
-            "effect magnitudes can be substantially inflated (Bassler et al. 2010)."
-        )
-
-    bet_summary: dict[str, Any] | None = None
-    if unscheduled:
-        if unscheduled_outcomes is not None:
-            bet_summary = fractional_kelly_betting_evalue(
-                unscheduled_outcomes,
-                null_p0=0.5,
-                kelly_fraction=0.5,
-                alpha=alpha_cutoff,
-                two_sided_split=True,
-            )
-            if sum(unscheduled_outcomes) != pos_flips or (len(unscheduled_outcomes) - sum(unscheduled_outcomes)) != neg_flips:
-                raise ValueError(
-                    "unscheduled_outcomes discordant counts must match pos_flips (1s) and neg_flips (0s)."
-                )
-            clears_stat = bool(bet_summary["rejects_null"])
-        else:
-            clears_stat = False
-            warnings.append(
-                "UNSCHEDULED_PEEK_WITHOUT_EPROCESS: fixed-schedule alpha cutoffs are invalid under unscheduled "
-                "peeking; supply sequential discordant `unscheduled_outcomes` for fractional-Kelly e-process."
-            )
-    else:
-        clears_stat = clears_p
-
-    clears_rz = delta >= rz_floor
-    if hard_fails:
-        verdict = "FAIL"
-    elif clears_stat and clears_rz:
-        if fresh and n >= 500 and b == 0.0 and m_total_arms == 1 and not unscheduled:
-            verdict = "PASS_CONFIRMED"
-        else:
-            verdict = "PASS_SCREEN"
-            if fresh and n < 500:
-                warnings.append("FRESH_DRAW_BELOW_500: requires n >= 500 to promote from PASS_SCREEN to PASS_CONFIRMED.")
-            if fresh and unscheduled:
-                warnings.append("FRESH_DRAW_UNSCHEDULED_PEEK_DOWNGRADE: unscheduled_peek=True prevents promotion to PASS_CONFIRMED.")
-    else:
-        verdict = "IN_THE_FUZZ"
-
-    bucket = "SURVIVED" if verdict in ("PASS_SCREEN", "PASS_CONFIRMED") else "CONTEXT_FAILED_1X"
-    return {
-        "verdict": verdict,
-        "bucket": bucket,
-        "mark": "" if bucket == "SURVIVED" else "[x]",
-        "x_count": 0 if bucket == "SURVIVED" else 1,
-        "n": n,
-        "fold": fold,
-        "fresh_draw": fresh,
-        "shared_fixed_control": shared,
-        "m_total_arms": m_total_arms,
-        "pos_flips": pos_flips,
-        "neg_flips": neg_flips,
-        "discordant_events": n_discordant,
-        "net_delta": delta,
-        "exact_mcnemar_p": p_exact,
-        "alpha_cutoff": alpha_cutoff,
-        "clears_stat_gate": clears_stat,
-        "bits_charged": b,
-        "russo_zou_bias_floor": rz_floor,
-        "clears_russo_zou_floor": clears_rz,
-        "worst_case_paired_se": worst_paired_se,
-        "side_effect_drift": side_effect_drift,
-        "max_side_effect_drift": max_side_effect_drift,
-        "null_toggle_diff": null_toggle_diff,
-        "min_pos_neg_ratio": min_ratio,
-        "unscheduled_peek": unscheduled,
-        "unscheduled_eprocess": bet_summary,
-        "hard_fails": hard_fails,
-        "warnings": warnings,
-    }
-
-
-def _atomic_write_bytes(target: Path, payload: bytes) -> None:
-    """TOCTOU-safe, symlink-refusing atomic file write that cleans up on any error."""
-    if target.is_symlink():
-        raise ValueError(f"Refusing to write through symlink: {target}")
-    if target.exists() and not target.is_file():
-        raise ValueError(f"Refusing to overwrite non-regular path: {target}")
-    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o644)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def _validate_prereg(prereg_doc: Any) -> dict[str, Any]:
-    """Strictly validate full 13-key prereg schema and locked policy fields (publish_bundle and verify_bundle)."""
-    if not isinstance(prereg_doc, dict) or prereg_doc.get("schema") != "frm_tools_prereg/v3":
-        raise ValueError("prereg file must be a JSON object with schema 'frm_tools_prereg/v3'.")
-    if set(prereg_doc.keys()) != _EXPECTED_PREREG_KEYS:
-        missing = sorted(_EXPECTED_PREREG_KEYS - set(prereg_doc.keys()))
-        extra = sorted(set(prereg_doc.keys()) - _EXPECTED_PREREG_KEYS)
-        raise ValueError(f"prereg keys mismatch (missing={missing}, unexpected={extra}).")
-    frozen_utc = prereg_doc.get("frozen_utc")
-    if not isinstance(frozen_utc, str) or not _UTC_ISO_RE.match(frozen_utc):
-        raise ValueError(f"prereg.frozen_utc must match YYYY-MM-DDTHH:MM:SSZ, got {frozen_utc!r}.")
-    try:
-        datetime.strptime(frozen_utc, "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError as exc:
-        raise ValueError(f"prereg.frozen_utc is not a valid calendar UTC timestamp: {frozen_utc!r}.") from exc
-    clean_title = _require_nonempty_str("prereg.title", prereg_doc.get("title"))
-    clean_control = _safe_candidate_id(prereg_doc.get("control_baseline"))
-    locked_max_drift = _require_finite("prereg.max_side_effect_drift", prereg_doc.get("max_side_effect_drift"))
-    if locked_max_drift < 0.0:
-        raise ValueError("prereg.max_side_effect_drift must be non-negative.")
-    if prereg_doc.get("zero_discretion_publish") is not True:
-        raise ValueError("prereg.zero_discretion_publish must be strictly True.")
-    if type(prereg_doc.get("max_folds")) is not int or prereg_doc.get("max_folds") != 3:
-        raise ValueError("prereg.max_folds must be integer 3.")
-    if prereg_doc.get("failed_bucket_mark") != "[x]":
-        raise ValueError("prereg.failed_bucket_mark must be '[x]'.")
-    _require_nonempty_str("prereg.pass_criterion", prereg_doc.get("pass_criterion"))
-    _require_nonempty_str("prereg.fail_criterion", prereg_doc.get("fail_criterion"))
-    strata = prereg_doc.get("pre_registered_mechanistic_strata")
-    if not isinstance(strata, list):
-        raise ValueError("prereg.pre_registered_mechanistic_strata must be a list.")
-    for idx, s in enumerate(strata):
-        _require_nonempty_str(f"prereg.pre_registered_mechanistic_strata[{idx}]", s)
-    pins = prereg_doc.get("artifact_sha256_pins")
-    if not isinstance(pins, dict):
-        raise ValueError("prereg.artifact_sha256_pins must be a dict.")
-    for pk, pv in pins.items():
-        if not isinstance(pk, str) or not pk.strip():
-            raise ValueError(f"prereg.artifact_sha256_pins key must be a non-empty string, got {pk!r}.")
-        if not isinstance(pv, str) or not _SHA256_HEX_RE.match(pv):
-            raise ValueError(f"prereg.artifact_sha256_pins[{pk!r}] must be a 64-hex lowercase SHA-256 digest.")
-
-    prereg_arms = prereg_doc.get("arms")
-    if not isinstance(prereg_arms, list) or not prereg_arms:
-        raise ValueError("prereg 'arms' must be a non-empty list of valid candidate ids.")
-    clean_arms: list[str] = []
-    seen_lower: set[str] = set()
-    for a in prereg_arms:
-        cid = _safe_candidate_id(a)
-        low = cid.lower()
-        if low == clean_control.lower():
-            raise ValueError(f"prereg arm {cid!r} collides with control_baseline {clean_control!r}.")
-        if low in seen_lower:
-            raise ValueError(f"prereg 'arms' contains duplicate or case-colliding id: {cid!r}.")
-        seen_lower.add(low)
-        clean_arms.append(cid)
-
-    return {
-        "title": clean_title,
-        "control_baseline": clean_control,
-        "max_side_effect_drift": locked_max_drift,
-        "arms": clean_arms,
-    }
-
-
-def create_prereg(
-    out_path: Path,
-    title: str,
-    pass_criterion: str,
-    fail_criterion: str,
-    arms: list[str],
-    strata: list[str],
-    artifact_paths: list[Path],
-    *,
-    control_baseline: str = "arm0_control",
-    max_side_effect_drift: float = 0.05,
-) -> dict[str, Any]:
-    """Freeze a SHA-256-sealed blind pre-registration record before running tests."""
-    clean_title = _require_nonempty_str("title", title)
-    clean_pass = _require_nonempty_str("pass_criterion", pass_criterion)
-    clean_fail = _require_nonempty_str("fail_criterion", fail_criterion)
-    clean_control = _safe_candidate_id(control_baseline)
-    locked_max_drift = _require_finite("max_side_effect_drift", max_side_effect_drift)
-    if locked_max_drift < 0.0:
-        raise ValueError("max_side_effect_drift must be non-negative.")
-    if not isinstance(arms, list) or not arms:
-        raise ValueError("arms must be a non-empty list of pre-registered candidate ids (excluding control_baseline).")
-    if not isinstance(strata, list):
-        raise ValueError("strata must be a list of strings.")
-
-    clean_arms: list[str] = []
-    seen_lower: set[str] = set()
-    for a in arms:
-        cid = _safe_candidate_id(a)
-        low = cid.lower()
-        if low == clean_control.lower():
-            raise ValueError(
-                f"Candidate arm {cid!r} duplicates control_baseline {clean_control!r}; "
-                "register control separately via control_baseline so it is not scored against itself."
-            )
-        if low in seen_lower:
-            raise ValueError(f"Duplicate or case-colliding arm id: {cid!r}.")
-        seen_lower.add(low)
-        clean_arms.append(cid)
-
-    clean_strata = [_require_nonempty_str("stratum", s) for s in strata]
-    pins: dict[str, str] = {}
-    for p in artifact_paths:
-        if not p.exists():
-            raise FileNotFoundError(f"Pre-reg artifact not found: {p}")
-        if p.is_symlink() or not p.is_file():
-            raise ValueError(f"Pre-reg artifact must be a regular non-symlink file: {p}")
-        key = p.name
-        if key in pins:
-            raise ValueError(f"Duplicate pinned artifact basename: {key!r}")
-        pins[key] = _sha256_bytes(p.read_bytes())
-
-    doc = {
-        "schema": "frm_tools_prereg/v3",
-        "frozen_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "title": clean_title,
-        "control_baseline": clean_control,
-        "max_side_effect_drift": locked_max_drift,
-        "max_folds": 3,
-        "zero_discretion_publish": True,
-        "failed_bucket_mark": "[x]",
-        "pass_criterion": clean_pass,
-        "fail_criterion": clean_fail,
-        "arms": clean_arms,
-        "pre_registered_mechanistic_strata": clean_strata,
-        "artifact_sha256_pins": pins,
-    }
-    if out_path.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlink out_path: {out_path}")
-    if out_path.exists() and not out_path.is_file():
-        raise ValueError(f"Refusing to overwrite non-regular out_path: {out_path}")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_bytes(out_path, (json.dumps(doc, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
+def _check_utf8_no_surrogates(s: str, *, max_str: int, label: str) -> None:
+    if len(s) > max_str: raise BudgetError("MAX_STRING_LEN_EXCEEDED", f"{label} len {len(s)} > {max_str}")
+    try: s.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc: raise SchemaError("INVALID_UNICODE_SURROGATE", f"{label} contains lone surrogate") from exc
+
+def strict_json_loads(raw: bytes | str, *, max_bytes: int = MAX_JSON_BYTES, max_depth: int = MAX_NESTING_DEPTH, max_records: int = MAX_RECORDS, max_str: int = MAX_STRING_LEN) -> Any:
+    if isinstance(raw, str):
+        try: raw_b = raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc: raise SchemaError("INVALID_UNICODE_SURROGATE", "input string contains lone surrogate") from exc
+    else: raw_b = raw
+    if len(raw_b) > max_bytes: raise BudgetError("MAX_JSON_BYTES_EXCEEDED", f"{len(raw_b)} > {max_bytes}")
+    try: doc = json.loads(raw_b.decode("utf-8", errors="strict"), parse_constant=_reject_const, object_pairs_hook=_reject_dups)
+    except FRMError: raise
+    except Exception as exc: raise SchemaError("JSON_PARSE_ERROR", str(exc)) from exc
+    count, stack = 0, [(doc, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth: raise BudgetError("MAX_NESTING_DEPTH_EXCEEDED", f"{depth} > {max_depth}")
+        if isinstance(cur, (dict, list)):
+            count += len(cur)
+            if count > max_records: raise BudgetError("MAX_RECORDS_EXCEEDED", f"{count} > {max_records}")
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    _check_utf8_no_surrogates(k, max_str=max_str, label="key")
+                    stack.append((v, depth + 1))
+            else: stack.extend((item, depth + 1) for item in cur)
+        elif isinstance(cur, str): _check_utf8_no_surrogates(cur, max_str=max_str, label="str")
+        elif isinstance(cur, float) and not math.isfinite(cur): raise SchemaError("NON_FINITE_JSON_FLOAT", repr(cur))
     return doc
 
+def strict_json_equal(a: Any, b: Any) -> bool:
+    if type(a) is not type(b): return False
+    if isinstance(a, dict): return a.keys() == b.keys() and all(strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list): return len(a) == len(b) and all(strict_json_equal(x, y) for x, y in zip(a, b))
+    return (a == b and math.copysign(1.0, a) == math.copysign(1.0, b)) if isinstance(a, float) else (a == b)
 
-def _render_index_markdown(
-    *,
-    prereg_title: str,
-    control_baseline: str,
-    locked_max_drift: float,
-    batch_fold: int,
-    fresh_draw: bool,
-    shared_fixed_control: bool,
-    m_total: int,
-    survived_rows: list[dict[str, Any]],
-    failed_1x_rows: list[dict[str, Any]],
-) -> bytes:
-    """Deterministically render INDEX.md from verified records (used by both publish and verify)."""
-    safe_title = _escape_md_cell(prereg_title)
-    idx_lines = [
-        f"# Publish Bundle — {safe_title}",
-        "",
-        "- **Policy:** Zero-discretion deterministic routing (`no_human_veto = true`).",
-        f"- **Control baseline:** `{control_baseline}` · **Locked max side-effect drift:** `{locked_max_drift}`.",
-        f"- **Fold / Mode:** `fold={batch_fold}`, `fresh_draw={str(fresh_draw).lower()}`, `shared_fixed_control={str(shared_fixed_control).lower()}`.",
-        f"- **Total pre-registered candidate arms evaluated:** `{m_total}` (`{len(survived_rows)}` survived, `{len(failed_1x_rows)}` marked `[x]` `1x` in this context).",
-        "",
-        "## Survived (`survived/`)",
-        "",
-    ]
-    if survived_rows:
-        idx_lines.append("| ID | Verdict | Net Delta | Stat Evidence | Side-Effect Drift | Context |")
-        idx_lines.append("|---|---|---:|---|---:|---|")
-        for r in survived_rows:
-            ev = r["evaluation"]
-            stat_col = "e-process (unscheduled peek)" if ev["unscheduled_peek"] else f"p={ev['exact_mcnemar_p']:.6g}"
-            idx_lines.append(
-                f"| `{r['id']}` | `{ev['verdict']}` | `{ev['net_delta']:+.6f}` | `{stat_col}` | `{ev['side_effect_drift']:+.6f}` | {_escape_md_cell(r['context'])} |"
-            )
+def _req_dict(name: str, val: Any, req: frozenset[str], opt: frozenset[str] = frozenset()) -> dict[str, Any]:
+    if not isinstance(val, dict): raise SchemaError("TYPE_ERROR", f"{name} must be JSON object")
+    keys = set(val)
+    if extra := sorted(keys - (req | opt)): raise SchemaError("UNKNOWN_SCHEMA_KEY", f"{name}: {extra}")
+    if missing := sorted(req - keys): raise SchemaError("MISSING_SCHEMA_KEY", f"{name}: {missing}")
+    return val
+
+def _req_id(name: str, val: Any, *, arm: bool = False) -> str:
+    if not isinstance(val, str) or not (_ARM_RE if arm else _ID_RE).match(val) or ".." in val: raise SchemaError("INVALID_ID", f"{name}={val!r}")
+    return val
+def _req_sha(name: str, val: Any) -> str:
+    if not isinstance(val, str) or not _SHA_RE.match(val): raise SchemaError("INVALID_SHA256", name)
+    return val
+def _req_int(name: str, val: Any, *, lo: int | None = None, hi: int | None = None) -> int:
+    if type(val) is not int: raise SchemaError("INVALID_INT", name)
+    if (lo is not None and val < lo) or (hi is not None and val > hi): raise SchemaError("INT_OUT_OF_RANGE", f"{name}={val}")
+    return val
+def _req_bin(name: str, val: Any) -> int:
+    if type(val) is not int or val not in (0, 1): raise SchemaError("INVALID_BINARY_SCORE", name)
+    return val
+def _req_bool(name: str, val: Any) -> bool:
+    if type(val) is not bool: raise SchemaError("INVALID_BOOL", name)
+    return val
+def _req_finite(name: str, val: Any, *, non_neg: bool = False) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)): raise SchemaError("INVALID_NUMBER", name)
+    try: fv = float(val)
+    except OverflowError as exc: raise SchemaError("NUMBER_OVERFLOW", name) from exc
+    if not math.isfinite(fv) or (non_neg and fv < 0.0): raise SchemaError("INVALID_NUMBER_RANGE", f"{name}={fv!r}")
+    return 0.0 if fv == 0.0 else fv
+def _req_utc(name: str, val: Any) -> str:
+    if not isinstance(val, str) or not _UTC_RE.match(val): raise SchemaError("INVALID_UTC_TIMESTAMP", f"{name}={val!r}")
+    try: datetime.strptime(val, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc: raise SchemaError("INVALID_UTC_CALENDAR", f"{name}={val!r}") from exc
+    return val
+def _req_symbol(name: str, val: Any) -> str:
+    if not isinstance(val, str) or not val or val != val.strip(): raise SchemaError("INVALID_ALPHABET_SYMBOL", f"{name}: leading/trailing whitespace or empty")
+    if any(ord(c) < 0x20 or ord(c) > 0x7E or c in "|\n\r" for c in val): raise SchemaError("INVALID_ALPHABET_SYMBOL", f"{name}: forbidden char in {val!r}")
+    return val
+
+
+# ---- Safe Filesystem & Atomic Generation Store ----
+
+def assert_no_symlink_ancestors(path: Path) -> Path:
+    """Reject '..' and NUL BEFORE normalization, then lstat EVERY path component from root."""
+    try: raw_str = os.fspath(path)
+    except TypeError as exc: raise FileSecurityError("INVALID_PATH_TYPE", repr(path)) from exc
+    if not isinstance(raw_str, str) or not raw_str: raise FileSecurityError("EMPTY_PATH", repr(raw_str))
+    if "\x00" in raw_str: raise FileSecurityError("NULL_BYTE_IN_PATH", repr(raw_str))
+    try: raw_str.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc: raise FileSecurityError("INVALID_PATH_ENCODING", repr(raw_str)) from exc
+    raw_p = Path(raw_str)
+    if ".." in raw_p.parts: raise FileSecurityError("PATH_TRAVERSAL_FORBIDDEN", f"Parent traversal '..' forbidden: {raw_str!r}")
+    full_p = raw_p if raw_p.is_absolute() else (Path(os.getcwd()) / raw_p)
+    if ".." in full_p.parts: raise FileSecurityError("PATH_TRAVERSAL_FORBIDDEN", repr(str(full_p)))
+    cur = Path(full_p.anchor) if full_p.anchor else Path(".")
+    for part in (full_p.parts[1:] if full_p.anchor else full_p.parts):
+        if part in ("", "."): continue
+        cur = cur / part
+        try: st = os.lstat(cur)
+        except FileNotFoundError: continue
+        except OSError as exc: raise FileSecurityError("PATH_STAT_ERROR", f"{cur}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode): raise FileSecurityError("SYMLINK_FORBIDDEN", str(cur))
+    return full_p
+
+def safe_read_bytes(path: Path, *, max_bytes: int = MAX_JSON_BYTES, expected_uid: int | None = None) -> bytes:
+    """FIFO-safe, symlink-refusing, bounded regular-file read (lstat before nonblocking O_NOFOLLOW open)."""
+    full_p = assert_no_symlink_ancestors(path)
+    try: lst = os.lstat(full_p)
+    except OSError as exc: raise FileSecurityError("SAFE_STAT_FAILED", f"{full_p}: {exc}") from exc
+    if stat.S_ISLNK(lst.st_mode): raise FileSecurityError("SYMLINK_FORBIDDEN", str(full_p))
+    if not stat.S_ISREG(lst.st_mode): raise FileSecurityError("NON_REGULAR_FILE", str(full_p))
+    try: fd = os.open(str(full_p), os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK)
+    except OSError as exc: raise FileSecurityError("SAFE_OPEN_FAILED", f"{full_p}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode): raise FileSecurityError("NON_REGULAR_FILE", str(full_p))
+        if expected_uid is not None and st.st_uid != expected_uid: raise FileSecurityError("UNOWNED_FILE_FORBIDDEN", f"uid {st.st_uid}")
+        if st.st_size > max_bytes: raise BudgetError("MAX_JSON_BYTES_EXCEEDED", f"{st.st_size} > {max_bytes}")
+        chunks, total = [], 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            while buf := fh.read(65536):
+                total += len(buf)
+                if total > max_bytes: raise BudgetError("MAX_JSON_BYTES_EXCEEDED", f"{total} > {max_bytes}")
+                chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        if fd >= 0: os.close(fd)
+
+def _fsync_dir(path: Path) -> None:
+    full_p = assert_no_symlink_ancestors(path)
+    fd = os.open(str(full_p), os.O_RDONLY | _O_DIR | _O_NOFOLLOW | _O_CLOEXEC)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def _write_fsync_new(path: Path, data: bytes) -> None:
+    full_p = assert_no_symlink_ancestors(path)
+    fd = os.open(str(full_p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as fh: fd = -1; fh.write(data); fh.flush(); os.fsync(fh.fileno())
+    finally:
+        if fd >= 0: os.close(fd)
+
+def _atomic_swap(target: Path, data: bytes) -> None:
+    full_t = assert_no_symlink_ancestors(target)
+    tmp = full_t.parent / f".{full_t.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+    try: _write_fsync_new(tmp, data); os.replace(tmp, full_t); _fsync_dir(full_t.parent)
+    except Exception:
+        try: tmp.unlink(missing_ok=True)
+        except OSError: pass
+        raise
+
+class BundleStore:
+    """Immutable generation store with exclusive flock, file+dir fsync, and atomic CURRENT swap."""
+    def __init__(self, root: Path) -> None:
+        self.root = assert_no_symlink_ancestors(root)
+
+    def _validate_root(self) -> None:
+        assert_no_symlink_ancestors(self.root)
+        if not self.root.exists(): return
+        if not stat.S_ISDIR(os.lstat(self.root).st_mode): raise FileSecurityError("STORE_ROOT_NOT_DIR", str(self.root))
+        my_uid = os.getuid()
+        with os.scandir(self.root) as it:
+            for ent in it:
+                if ent.is_symlink(): raise FileSecurityError("SYMLINK_FORBIDDEN", ent.name)
+                if ent.name in (".lock", "CURRENT"):
+                    if not ent.is_file(follow_symlinks=False): raise FileSecurityError("NON_REGULAR_STORE_FILE", ent.name)
+                elif _GEN_RE.match(ent.name):
+                    if not ent.is_dir(follow_symlinks=False): raise FileSecurityError("NON_DIR_GENERATION", ent.name)
+                elif _STAGING_RE.match(ent.name) and ent.is_dir(follow_symlinks=False) and ent.stat(follow_symlinks=False).st_uid == my_uid:
+                    continue
+                elif _CUR_TMP_RE.match(ent.name) and ent.is_file(follow_symlinks=False) and ent.stat(follow_symlinks=False).st_uid == my_uid:
+                    continue
+                else:
+                    raise FileSecurityError("UNOWNED_STORE_ENTRY", ent.name)
+
+    def current_generation(self) -> Path | None:
+        assert_no_symlink_ancestors(self.root)
+        ptr = self.root / "CURRENT"
+        if not ptr.exists(): return None
+        try: name = safe_read_bytes(ptr, max_bytes=64).decode("ascii").strip()
+        except UnicodeDecodeError as exc: raise FileSecurityError("INVALID_CURRENT_POINTER", "non-ascii CURRENT") from exc
+        if not _GEN_RE.match(name): raise FileSecurityError("INVALID_CURRENT_POINTER", repr(name))
+        gdir = self.root / name
+        assert_no_symlink_ancestors(gdir)
+        try: st = os.lstat(gdir)
+        except OSError as exc: raise FileSecurityError("CURRENT_GEN_MISSING", str(gdir)) from exc
+        if not stat.S_ISDIR(st.st_mode): raise FileSecurityError("CURRENT_GEN_NOT_DIR", str(gdir))
+        return gdir
+
+    def commit_generation(self, files: dict[str, bytes], manifest_bytes: bytes, *, inject_crash_after: int | None = None) -> tuple[str, Path]:
+        assert_no_symlink_ancestors(self.root)
+        if self.root.exists() and not stat.S_ISDIR(os.lstat(self.root).st_mode): raise FileSecurityError("STORE_ROOT_NOT_DIR", str(self.root))
+        self.root.mkdir(parents=True, exist_ok=True); _fsync_dir(self.root)
+        lpath = self.root / ".lock"; assert_no_symlink_ancestors(lpath)
+        lfd = os.open(str(lpath), os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX); self._validate_root()
+            with os.scandir(self.root) as it:
+                nums = [0] + [int(e.name.split("_")[1]) for e in it if _GEN_RE.match(e.name)]
+            gen_name = f"gen_{max(nums) + 1:04d}"
+            gen_dir, stage_dir = self.root / gen_name, self.root / f".staging_{os.getpid()}_{secrets.token_hex(8)}"
+            os.mkdir(stage_dir, 0o755); subdirs: set[Path] = set()
+            for idx, rel in enumerate(sorted(files), start=1):
+                rp = Path(rel)
+                if rp.is_absolute() or ".." in rp.parts or "\x00" in rel: raise FileSecurityError("INVALID_RELATIVE_PATH", rel)
+                tgt = stage_dir / rp
+                if tgt.parent != stage_dir: tgt.parent.mkdir(parents=True, exist_ok=True); subdirs.add(tgt.parent)
+                _write_fsync_new(tgt, files[rel])
+                if inject_crash_after is not None and idx >= inject_crash_after: raise RuntimeError("INJECTED_WRITER_CRASH")
+            _write_fsync_new(stage_dir / "publish_manifest.json", manifest_bytes)
+            for sd in sorted(subdirs): _fsync_dir(sd)
+            _fsync_dir(stage_dir); os.rename(stage_dir, gen_dir); _fsync_dir(self.root)
+            _atomic_swap(self.root / "CURRENT", f"{gen_name}\n".encode("ascii"))
+            return gen_name, gen_dir
+        finally:
+            try: fcntl.flock(lfd, fcntl.LOCK_UN)
+            finally: os.close(lfd)
+
+
+# ---- Exact Rational McNemar, Certified Outward Interval, Holm, Russo-Zou, E-Process ----
+
+@contextmanager
+def _dec_ctx() -> Iterator[decimal.Context]:
+    with decimal.localcontext() as ctx: ctx.prec, ctx.Emin, ctx.Emax = 50, -999_999_999, 999_999_999; yield ctx
+
+def _log10_int_ratio(num: int, den: int) -> float:
+    s1, s2 = max(0, num.bit_length() - 60), max(0, den.bit_length() - 60)
+    return math.log10(num >> s1) - math.log10(den >> s2) + (s1 - s2) * math.log10(2.0)
+
+def _dec_ln_iv(x: decimal.Decimal) -> tuple[decimal.Decimal, decimal.Decimal]:
+    with _dec_ctx() as ctx:
+        v = x.ln(); pad = (abs(v) + 1) * _DEC_PAD
+        ctx.rounding = decimal.ROUND_FLOOR; lo = v - pad
+        ctx.rounding = decimal.ROUND_CEILING; hi = v + pad
+    return lo, hi
+
+def _dec_exp_iv(x_lo: decimal.Decimal, x_hi: decimal.Decimal) -> tuple[decimal.Decimal, decimal.Decimal]:
+    with _dec_ctx() as ctx:
+        lo_r, hi_r = x_lo.exp(), x_hi.exp()
+        ctx.rounding = decimal.ROUND_FLOOR; lo = lo_r * (_D(1) - _DEC_PAD)
+        ctx.rounding = decimal.ROUND_CEILING; hi = min(_D(1), hi_r * (_D(1) + _DEC_PAD))
+    return min(lo, hi), hi
+
+def _certified_mcnemar_interval(d: int, k: int) -> dict[str, Any]:
+    """Formally outward-rounded [p_lo, p_hi] via Robbins/Stirling 1/(12n+1) < R(n) < 1/(12n) + geometric tail."""
+    with _dec_ctx() as ctx:
+        if k == 0:
+            dm1 = _D(d - 1)
+            ctx.rounding = decimal.ROUND_FLOOR; log_p_lo = -dm1 * _LN2_HI
+            ctx.rounding = decimal.ROUND_CEILING; log_p_hi = -dm1 * _LN2_LO
+        else:
+            m = d - k
+            dd, dk, dm, half = _D(d), _D(k), _D(m), _D("0.5")
+            lnd_lo, lnd_hi = _dec_ln_iv(dd); lnk_lo, lnk_hi = _dec_ln_iv(dk); lnm_lo, lnm_hi = _dec_ln_iv(dm)
+            ctx.rounding = decimal.ROUND_FLOOR
+            rd_lo, rk_lo, rm_lo = _D(1) / (12 * d + 1), _D(1) / (12 * k + 1), _D(1) / (12 * m + 1)
+            pos_lo = (dd + half) * lnd_lo + rd_lo
+            neg_lo = (dk + half) * lnk_lo + (dm + half) * lnm_lo + _HLN2PI_LO + dd * _LN2_LO + rk_lo + rm_lo
+            ctx.rounding = decimal.ROUND_CEILING
+            rd_hi, rk_hi, rm_hi = _D(1) / (12 * d), _D(1) / (12 * k), _D(1) / (12 * m)
+            pos_hi = (dd + half) * lnd_hi + rd_hi
+            neg_hi = (dk + half) * lnk_hi + (dm + half) * lnm_hi + _HLN2PI_HI + dd * _LN2_HI + rk_hi + rm_hi
+            ctx.rounding = decimal.ROUND_FLOOR; pmf_lo = pos_lo - neg_hi
+            ctx.rounding = decimal.ROUND_CEILING; pmf_hi = pos_hi - neg_lo
+
+            t_lo = t_hi = s_lo = s_hi = _D(1); steps = 0
+            for j in range(1, min(k, 2000) + 1):
+                steps = j; nj, dj = _D(k - j + 1), _D(m + j)
+                ctx.rounding = decimal.ROUND_FLOOR; t_lo = (t_lo * nj) / dj; s_lo += t_lo
+                ctx.rounding = decimal.ROUND_CEILING; t_hi = (t_hi * nj) / dj; s_hi += t_hi
+                if j < k and t_hi < s_lo * _D("1e-30"): break
+            if steps < k:
+                ctx.rounding = decimal.ROUND_CEILING
+                s_hi += (t_hi * _D(k - steps)) / _D(d - 2 * k + 2 * steps + 1)
+            lns_lo, _ = _dec_ln_iv(s_lo); _, lns_hi = _dec_ln_iv(s_hi)
+            ctx.rounding = decimal.ROUND_FLOOR; log_p_lo = min(_D(0), _LN2_LO + pmf_lo + lns_lo)
+            ctx.rounding = decimal.ROUND_CEILING; log_p_hi = min(_D(0), _LN2_HI + pmf_hi + lns_hi)
+
+        ctx.rounding = decimal.ROUND_FLOOR; log10_lo = _D(0) if log_p_lo == 0 else (log_p_lo / _LN10_LO)
+        ctx.rounding = decimal.ROUND_CEILING; log10_hi = _D(0) if log_p_hi == 0 else (log_p_hi / _LN10_HI)
+        if log10_lo > _D("-900000000"):
+            p_lo, p_hi = _dec_exp_iv(log_p_lo, log_p_hi)
+            p_lo_s = "1" if p_lo >= 1 else str(p_lo)
+            p_hi_s = "1" if (log_p_hi >= 0 or p_hi >= 1) else str(p_hi)
+        else:
+            p_lo_s = f"10^({log10_lo})"
+            p_hi_s = "1" if log10_hi >= 0 else f"10^({log10_hi})"
+    return {"kind": "certified_interval", "inference_status": "certified_interval", "discordant_events": d,
+            "log_p_lo": str(log_p_lo), "log_p_hi": str(log_p_hi), "p_lo": p_lo_s, "p_hi": p_hi_s,
+            "log10_p_lo": str(log10_lo), "log10_p_hi": str(log10_hi), "positive": True}
+
+def mcnemar_tail(pos_flips: int, neg_flips: int, *, exact_cap: int = DEFAULT_EXACT_CAP, beyond_exact_policy: Literal["certified_interval", "unsupported"] = "certified_interval") -> dict[str, Any]:
+    """Exact rational two-sided McNemar tail for d <= exact_cap; certified outward interval or unsupported above."""
+    pos_flips, neg_flips = _req_int("pos_flips", pos_flips, lo=0, hi=MAX_SAFE_INT), _req_int("neg_flips", neg_flips, lo=0, hi=MAX_SAFE_INT)
+    exact_cap = _req_int("exact_cap", exact_cap, lo=1, hi=MAX_EXACT_CAP)
+    if beyond_exact_policy not in ("certified_interval", "unsupported"): raise SchemaError("INVALID_BEYOND_EXACT_POLICY", repr(beyond_exact_policy))
+    d = pos_flips + neg_flips
+    if d > MAX_SAFE_INT: raise SchemaError("INT_OUT_OF_RANGE", f"d={d} > {MAX_SAFE_INT}")
+    if d == 0 or abs(pos_flips - neg_flips) <= 1:
+        return {"kind": "exact_rational", "inference_status": "exact", "discordant_events": d, "numerator": "1", "denominator": "1", "positive": True, "log10_approx": 0.0}
+    k = min(pos_flips, neg_flips)
+    if d <= exact_cap:
+        term = total = 1
+        for i in range(1, k + 1): term = (term * (d - i + 1)) // i; total += term
+        raw_num, den = 2 * total, 1 << d
+        if raw_num >= den: red_num, red_den = 1, 1
+        else: tz = (raw_num & -raw_num).bit_length() - 1; red_num, red_den = raw_num >> tz, 1 << (d - tz)
+        return {"kind": "exact_rational", "inference_status": "exact", "discordant_events": d, "numerator": str(red_num), "denominator": str(red_den), "positive": True, "log10_approx": round(_log10_int_ratio(red_num, red_den), 6)}
+    if beyond_exact_policy == "unsupported":
+        return {"kind": "unsupported", "inference_status": "unsupported_beyond_exact_bound", "discordant_events": d, "exact_cap": exact_cap, "positive": True}
+    return _certified_mcnemar_interval(d, k)
+
+def compare_tail_to_rational(tail: dict[str, Any], cutoff: Fraction) -> str:
+    """Compare tail against exact rational cutoff with zero binary64 rounding (exact <= on ties)."""
+    if not isinstance(tail, dict) or "kind" not in tail: raise SchemaError("INVALID_TAIL", repr(tail))
+    if not isinstance(cutoff, Fraction): raise SchemaError("INVALID_CUTOFF", "cutoff must be Fraction")
+    kind = tail["kind"]
+    if kind == "unsupported": return "unsupported_beyond_exact_bound"
+    if cutoff <= 0: return "fail_to_reject"
+    if cutoff >= 1: return "reject"
+    if kind == "exact_rational":
+        return "reject" if int(tail["numerator"]) * cutoff.denominator <= cutoff.numerator * int(tail["denominator"]) else "fail_to_reject"
+    if kind == "certified_interval":
+        ln_n_lo, ln_n_hi = _dec_ln_iv(_D(cutoff.numerator)); ln_d_lo, ln_d_hi = _dec_ln_iv(_D(cutoff.denominator))
+        with _dec_ctx() as ctx:
+            ctx.rounding = decimal.ROUND_FLOOR; cut_lo = ln_n_lo - ln_d_hi
+            ctx.rounding = decimal.ROUND_CEILING; cut_hi = ln_n_hi - ln_d_lo
+        p_lo, p_hi = _D(tail["log_p_lo"]), _D(tail["log_p_hi"])
+        return "reject" if p_hi <= cut_lo else ("fail_to_reject" if p_lo > cut_hi else "straddling_interval_inconclusive")
+    raise SchemaError("UNKNOWN_TAIL_KIND", str(kind))
+
+def holm_bonferroni_exact(tails_by_arm: dict[str, dict[str, Any]], alpha: Fraction, family_size: int) -> dict[str, dict[str, Any]]:
+    """Full-family exact step-down Holm-Bonferroni over rational thresholds."""
+    if not isinstance(alpha, Fraction) or not (Fraction(0) < alpha < Fraction(1)) or type(family_size) is not int or family_size < max(1, len(tails_by_arm)):
+        raise SchemaError("INVALID_HOLM_ARGS", f"alpha={alpha!r}, m={family_size!r}")
+    all_exact = all(t["kind"] in ("exact_rational", "unsupported") for t in tails_by_arm.values())
+    def _key(item: tuple[str, dict[str, Any]]) -> tuple[int, Any, str]:
+        aid, t = item
+        if t["kind"] == "unsupported": return (1, 0, aid)
+        if all_exact: return (0, Fraction(int(t["numerator"]), int(t["denominator"])), aid)
+        if t["kind"] == "exact_rational":
+            with _dec_ctx() as ctx:
+                ctx.rounding = decimal.ROUND_CEILING
+                return (0, _dec_ln_iv(_D(t["numerator"]))[1] - _dec_ln_iv(_D(t["denominator"]))[0], aid)
+        return (0, _D(t["log_p_hi"]), aid)
+    out, still_rej = {}, True
+    for rank, (aid, tail) in enumerate(sorted(tails_by_arm.items(), key=_key)):
+        cutoff = alpha / (family_size - rank)
+        cmp_res = compare_tail_to_rational(tail, cutoff)
+        if still_rej and cmp_res == "reject": sig, status = True, "rejected"
+        else: still_rej, sig, status = False, False, (cmp_res if cmp_res != "reject" else "blocked_by_holm_stepdown")
+        out[aid] = {"rank": rank, "significant": sig, "decision_status": status, "cutoff": {"numerator": str(cutoff.numerator), "denominator": str(cutoff.denominator)}}
+    return out
+
+def russo_zou_expectation_bound(n: int, bits: float | None, *, width: int) -> dict[str, Any]:
+    n = _req_int("n", n, lo=1, hi=MAX_SAFE_INT)
+    if type(width) is not int or width not in (1, 2): raise SchemaError("INVALID_RZ_WIDTH", repr(width))
+    se = 1.0 / math.sqrt(float(n))
+    if bits is None:
+        return {"bound": None, "width": width, "worst_case_paired_se": se, "adaptive_inference_disabled": True, "assumptions": "Unbounded release channel disables Russo-Zou information bound."}
+    b = _req_finite("bits", bits, non_neg=True)
+    scale = math.sqrt(math.log(2.0) / 2.0) if width == 1 else math.sqrt(2.0 * math.log(2.0))
+    scope = "verified_common_control_width_1" if width == 1 else "paired_difference_width_2"
+    return {"bound": 0.0 if b == 0.0 else scale * math.sqrt(b / float(n)), "width": width, "worst_case_paired_se": se, "adaptive_inference_disabled": False, "assumptions": f"Expectation screen only ({scope}); preserves paired SE 1/sqrt(n)."}
+
+def martingale_bet_evalue(ordered_discordant: list[int], *, alpha: Fraction, kelly_fraction: float = 0.5, two_sided_split: bool = True) -> dict[str, Any]:
+    """Predictable fractional-Kelly e-process with exact Fraction (<=500) or certified ROUND_FLOOR Decimal wealth."""
+    if not isinstance(ordered_discordant, list): raise SchemaError("INVALID_EPROCESS_ARGS", "ordered_discordant must be list")
+    if not isinstance(alpha, Fraction) or not (Fraction(0) < alpha < Fraction(1)): raise SchemaError("INVALID_EPROCESS_ARGS", f"alpha={alpha!r}")
+    kf = _req_finite("kelly_fraction", kelly_fraction)
+    if not (0.0 < kf <= 0.5): raise SchemaError("INVALID_EPROCESS_ARGS", f"kelly={kf}")
+    two_sided_split = _req_bool("two_sided_split", two_sided_split)
+    kf_frac = Fraction(kf); thresh = (Fraction(2) / alpha) if two_sided_split else (Fraction(1) / alpha)
+    def _step_factor(idx: int, s_prev: int, x: int) -> Fraction:
+        _req_bin(f"ordered_discordant[{idx}]", x)
+        lam = min(Fraction(19, 10), kf_frac * max(Fraction(0), Fraction(s_prev + 1, idx + 2) - Fraction(1, 2)) * 4)
+        return Fraction(1) + lam * (Fraction(x) - Fraction(1, 2))
+    if len(ordered_discordant) <= 500:
+        w = max_w = Fraction(1); s_prev = 0
+        for idx, x in enumerate(ordered_discordant):
+            w *= _step_factor(idx, s_prev, x)
+            if w > max_w: max_w = w
+            s_prev += x
+        rejects = max_w >= thresh
+        log10_final, log10_max = round(_log10_int_ratio(w.numerator, w.denominator), 6), round(_log10_int_ratio(max_w.numerator, max_w.denominator), 6)
     else:
-        idx_lines.append("_None survived in this tested context._")
-
-    idx_lines += [
-        "",
-        "## Failed / In-The-Fuzz in This Context — Marked `[x]` (`context_failed_1x/`)",
-        "",
-        f"> {CONTEXT_FAILED_1X_NOTE}",
-        "",
-    ]
-    if failed_1x_rows:
-        idx_lines.append("| Mark | ID | Verdict | Net Delta | Stat Evidence | Side-Effect Drift | Context |")
-        idx_lines.append("|---|---|---|---:|---|---:|---|")
-        for r in failed_1x_rows:
-            ev = r["evaluation"]
-            stat_col = "e-process (unscheduled peek)" if ev["unscheduled_peek"] else f"p={ev['exact_mcnemar_p']:.6g}"
-            idx_lines.append(
-                f"| `[x]` (`1x`) | `{r['id']}` | `{ev['verdict']}` | `{ev['net_delta']:+.6f}` | `{stat_col}` | `{ev['side_effect_drift']:+.6f}` | {_escape_md_cell(r['context'])} |"
-            )
-    else:
-        idx_lines.append("_None._")
-    idx_lines.append("")
-    return "\n".join(idx_lines).encode("utf-8")
+        log_w_lo = max_log_w_lo = _D(0); s_prev = 0
+        with _dec_ctx() as ctx:
+            for idx, x in enumerate(ordered_discordant):
+                fac = _step_factor(idx, s_prev, x)
+                ln_fn_lo, _ = _dec_ln_iv(_D(fac.numerator)); _, ln_fd_hi = _dec_ln_iv(_D(fac.denominator))
+                ctx.rounding = decimal.ROUND_FLOOR; log_w_lo += ln_fn_lo - ln_fd_hi
+                if log_w_lo > max_log_w_lo: max_log_w_lo = log_w_lo
+                s_prev += x
+            _, ln_tn_hi = _dec_ln_iv(_D(thresh.numerator)); ln_td_lo, _ = _dec_ln_iv(_D(thresh.denominator))
+            ctx.rounding = decimal.ROUND_CEILING; log_thresh_hi = ln_tn_hi - ln_td_lo
+        rejects = max_log_w_lo >= log_thresh_hi
+        log10_final, log10_max = round(float(log_w_lo / _LN10_LO), 6), round(float(max_log_w_lo / _LN10_LO), 6)
+    return {"n_discordant": len(ordered_discordant), "kelly_fraction": kf, "two_sided_split": two_sided_split,
+            "threshold_fraction": {"numerator": str(thresh.numerator), "denominator": str(thresh.denominator)},
+            "log10_final_e": log10_final, "max_log10_e": log10_max, "rejects_null": bool(rejects)}
 
 
-def _compute_bundle_artifacts(
-    prereg_doc: dict[str, Any],
-    prereg_bytes: bytes,
-    batch_doc: dict[str, Any],
-    batch_bytes: bytes,
-) -> tuple[dict[str, bytes], dict[str, Any]]:
-    """Pure in-memory deterministic computation of all bundle files and manifest (zero disk writes)."""
-    pre_info = _validate_prereg(prereg_doc)
-    prereg_arm_set = set(pre_info["arms"])
-    locked_max_drift = pre_info["max_side_effect_drift"]
+# ---- Witness Registry, TrustPolicy, VerifiedHistory & Selector Release Channel ----
 
-    if not isinstance(batch_doc, dict):
-        raise ValueError("batch file must be a JSON object.")
-    unknown_batch_keys = sorted(set(batch_doc.keys()) - _ALLOWED_BATCH_KEYS)
-    if unknown_batch_keys:
-        raise ValueError(f"Unknown key(s) in batch JSON (fail-closed against typos): {unknown_batch_keys}.")
-    if "fold" not in batch_doc:
-        raise ValueError("batch JSON must explicitly specify 'fold' (1, 2, or 3).")
+def admission_digest(study_id: str, family_id: str, attempt_id: str, sampling_frame_sha256: str, fresh_draw: bool) -> str:
+    return sha256_bytes(canonical_json_bytes({"study_id": study_id, "family_id": family_id, "attempt_id": attempt_id, "sampling_frame_sha256": sampling_frame_sha256, "fresh_draw": fresh_draw}))
 
-    fresh_draw = _require_bool("batch.fresh_draw", batch_doc.get("fresh_draw", False))
-    shared_fixed_control = _require_bool("batch.shared_fixed_control", batch_doc.get("shared_fixed_control", False))
-    batch_fold = _require_int("batch.fold", batch_doc["fold"])
-    if batch_fold not in (1, 2, 3):
-        raise ValueError("batch.fold must be in {1, 2, 3}.")
-    if fresh_draw and len(prereg_arm_set) != 1:
-        raise ValueError("0-bit fresh_draw batch requires exactly 1 pre-registered confirmation arm.")
+def _signing_bytes(kind: str, obj: dict[str, Any]) -> bytes:
+    return f"frm-v0.2:{kind}:{obj['domain']}\n".encode("ascii") + canonical_json_bytes({k: v for k, v in obj.items() if k != "signature"})
+def receipt_signing_bytes(r: dict[str, Any]) -> bytes: return _signing_bytes("receipt", r)
+def checkpoint_signing_bytes(cp: dict[str, Any]) -> bytes: return _signing_bytes("checkpoint", cp)
 
-    candidates = batch_doc.get("candidates")
-    if not isinstance(candidates, list) or not candidates:
-        raise ValueError("Batch JSON must contain a non-empty 'candidates' list.")
+def _validate_receipt(r: Any) -> dict[str, Any]:
+    d = _req_dict("receipt", r, _K["receipt"])
+    if d["schema"] != SCHEMA_RECEIPT or not isinstance(d["event_type"], str) or d["event_type"] not in _VALID_EVENTS: raise SchemaError("INVALID_RECEIPT", repr(d.get("event_type")))
+    for k in ("domain", "study_id", "attempt_id", "signer_id"): _req_id(f"receipt.{k}", d[k])
+    _req_sha("receipt.subject_sha256", d["subject_sha256"]); _req_sha("receipt.prev_receipt_sha256", d["prev_receipt_sha256"])
+    _req_int("receipt.sequence", d["sequence"], lo=1); _req_utc("receipt.witnessed_utc", d["witnessed_utc"])
+    if not isinstance(d["signature"], str) or not d["signature"]: raise SchemaError("INVALID_SIGNATURE", "empty")
+    return d
 
-    seen_ids: set[str] = set()
-    parsed: list[dict[str, Any]] = []
-    fixed_p_map: dict[str, float] = {}
-    for idx, row in enumerate(candidates):
-        if not isinstance(row, dict):
-            raise ValueError(f"candidates[{idx}] must be a JSON object.")
-        unknown_cand_keys = sorted(set(row.keys()) - _ALLOWED_CANDIDATE_KEYS)
-        if unknown_cand_keys:
-            raise ValueError(
-                f"Unknown key(s) in candidates[{idx}] (fail-closed against typos): {unknown_cand_keys}."
-            )
-        for req_k in ("id", "n", "pos_flips", "neg_flips"):
-            if req_k not in row:
-                raise ValueError(f"candidates[{idx}] missing required field {req_k!r}.")
-        cid = _safe_candidate_id(row["id"])
-        if cid in seen_ids:
-            raise ValueError(f"Duplicate candidate id in batch: {cid!r}")
-        seen_ids.add(cid)
-        if "fold" in row and _require_int(f"candidates[{idx}].fold", row["fold"]) != batch_fold:
-            raise ValueError(
-                f"Candidate {cid!r} fold ({row['fold']}) disagrees with batch.fold ({batch_fold}); "
-                "all candidates in a batch must share one fold to prevent fold-splitting multiplicity evasion."
-            )
-        cand_max_drift = locked_max_drift
-        if "max_side_effect_drift" in row:
-            cand_max_drift = _require_finite(f"candidates[{idx}].max_side_effect_drift", row["max_side_effect_drift"])
-            if cand_max_drift < 0.0:
-                raise ValueError(f"Candidate {cid!r} max_side_effect_drift must be non-negative.")
-            if cand_max_drift > locked_max_drift:
-                raise ValueError(
-                    f"Candidate {cid!r} cannot relax pre-registered max_side_effect_drift "
-                    f"({cand_max_drift} > {locked_max_drift})."
-                )
-        cand_drift = _require_finite(f"candidates[{idx}].side_effect_drift", row.get("side_effect_drift", 0.0))
-        cand_toggle = _require_finite(f"candidates[{idx}].null_toggle_diff", row.get("null_toggle_diff", 0.0))
-        integrity_failed = (abs(cand_drift) > cand_max_drift) or (abs(cand_toggle) > 0.0)
-        is_peek = _require_bool(f"candidates[{idx}].unscheduled_peek", row.get("unscheduled_peek", False))
-        # Neither unscheduled-peek arms nor integrity-failed arms may enter Holm step-down
-        if (not is_peek) and (not integrity_failed):
-            fixed_p_map[cid] = exact_mcnemar_p(row["pos_flips"], row["neg_flips"])
-        parsed.append({
-            **row,
-            "id": cid,
-            "unscheduled_peek": is_peek,
-            "_integrity_failed": integrity_failed,
-            "_cand_max_drift": cand_max_drift,
-        })
+@dataclass(frozen=True)
+class TrustPolicy:
+    """External pinned trust keys: stdlib HMAC-SHA256 + pluggable callable verifier interface."""
+    trusted_signers: frozenset[str]
+    hmac_keys: dict[str, bytes] = field(default_factory=dict)
+    verifiers: dict[str, Callable[[bytes, str], bool]] = field(default_factory=dict)
+    required_domain: str = DEFAULT_DOMAIN
 
-    if seen_ids != prereg_arm_set:
-        missing = sorted(prereg_arm_set - seen_ids)
-        extra = sorted(seen_ids - prereg_arm_set)
-        raise ValueError(
-            f"Batch candidate IDs must match pre-registered arms exactly (missing={missing}, unregistered={extra})."
-        )
+    def _check_sig(self, signer_id: str, payload: bytes, sig: str) -> bool:
+        if not isinstance(signer_id, str) or signer_id not in self.trusted_signers or not isinstance(sig, str) or not sig: return False
+        if signer_id in self.verifiers: return bool(self.verifiers[signer_id](payload, sig))
+        if signer_id in self.hmac_keys: return hmac.compare_digest(hmac.new(self.hmac_keys[signer_id], payload, hashlib.sha256).hexdigest(), sig)
+        return False
 
-    m_total = len(prereg_arm_set)
-    base_alpha = FRESH_DRAW_ALPHA if fresh_draw else FOLD_ALPHA_BUDGET[batch_fold]
-    holm_res = holm_bonferroni(fixed_p_map, alpha=base_alpha, family_size=m_total)
+    def verify_receipt(self, r: dict[str, Any]) -> bool:
+        try: _validate_receipt(r)
+        except FRMError: return False
+        return r["domain"] == self.required_domain and self._check_sig(r["signer_id"], receipt_signing_bytes(r), r["signature"])
 
-    survived_rows: list[dict[str, Any]] = []
-    failed_1x_rows: list[dict[str, Any]] = []
-    staged_files: dict[str, bytes] = {}
-    file_hashes: dict[str, str] = {}
+    def verify_checkpoint(self, cp: dict[str, Any]) -> bool:
+        try:
+            _req_dict("checkpoint", cp, _K["cp"])
+            if cp["schema"] != SCHEMA_CHECKPOINT or cp["domain"] != self.required_domain: return False
+            _req_id("cp.study_id", cp["study_id"]); _req_int("cp.latest_sequence", cp["latest_sequence"], lo=1)
+            _req_int("cp.receipt_count", cp["receipt_count"], lo=1); _req_sha("cp.head_receipt_sha256", cp["head_receipt_sha256"])
+            _req_utc("cp.witnessed_utc", cp["witnessed_utc"]); _req_id("cp.signer_id", cp["signer_id"])
+            if not isinstance(cp["attempt_ids"], list) or not all(isinstance(a, str) for a in cp["attempt_ids"]): return False
+        except FRMError: return False
+        return self._check_sig(cp["signer_id"], checkpoint_signing_bytes(cp), cp["signature"])
 
-    for row in sorted(parsed, key=lambda r: r["id"]):
-        cid = row["id"]
-        is_peek = row["unscheduled_peek"]
-        req_bits = row.get("bits_leaked")
+    @classmethod
+    def from_json_doc(cls, doc: Any) -> "TrustPolicy":
+        d = _req_dict("trust_policy", doc, frozenset({"trusted_signers", "hmac_keys_hex"}), frozenset({"required_domain"}))
+        ts, hk = d["trusted_signers"], d["hmac_keys_hex"]
+        if not isinstance(ts, list) or not ts: raise SchemaError("INVALID_TRUSTED_SIGNERS", "must be non-empty list")
+        if not isinstance(hk, dict): raise SchemaError("INVALID_HMAC_KEYS", "must be dict")
+        signers = frozenset(_req_id("signer", s) for s in ts)
+        keys: dict[str, bytes] = {}
+        for k, v in hk.items():
+            sid = _req_id("hmac_key_signer", k)
+            if not isinstance(v, str) or not v: raise SchemaError("INVALID_HMAC_KEY_HEX", sid)
+            try: keys[sid] = bytes.fromhex(v)
+            except ValueError as exc: raise SchemaError("INVALID_HMAC_KEY_HEX", f"{sid}: {exc}") from exc
+        dom = _req_id("required_domain", d.get("required_domain", DEFAULT_DOMAIN))
+        return cls(signers, keys, required_domain=dom)
+
+class Witness(Protocol):
+    def admit_attempt(self, study_id: str, family_id: str, attempt_id: str, *, sampling_frame_sha256: str, fresh_draw: bool) -> dict[str, Any]: ...
+    def record_freeze(self, plan: dict[str, Any], *, plan_sha256: str) -> dict[str, Any]: ...
+    def record_acquisition(self, study_id: str, attempt_id: str, look_id: str, acquisition_sha256: str, *, sampling_frame_sha256: str, fresh_draw: bool) -> dict[str, Any]: ...
+    def record_release(self, study_id: str, attempt_id: str, look_id: str, release_sha256: str, *, alphabet_id: str | None = None, max_count: int | None = None) -> dict[str, Any]: ...
+    def record_publish(self, study_id: str, attempt_id: str, manifest_sha256: str) -> dict[str, Any]: ...
+    def checkpoint(self, study_id: str) -> dict[str, Any]: ...
+    def receipts_for_study(self, study_id: str) -> list[dict[str, Any]]: ...
+
+def _coerce_releases(releases: Any) -> tuple[dict[str, Any], ...]:
+    if releases is None: return ()
+    if not isinstance(releases, (list, tuple)): raise SchemaError("INVALID_RELEASES_TYPE", "releases must be a list of release objects")
+    out: list[dict[str, Any]] = []
+    for idx, r in enumerate(releases):
+        if not isinstance(r, dict): raise SchemaError("INVALID_RELEASES_TYPE", f"releases[{idx}] must be JSON object")
+        out.append(dict(r))
+    return tuple(out)
+
+@dataclass(frozen=True)
+class VerifiedHistory:
+    trust_scope: Literal["local_integrity_only", "externally_anchored"]
+    receipts: tuple[dict[str, Any], ...] = ()
+    checkpoint: dict[str, Any] | None = None
+    releases: tuple[dict[str, Any], ...] = ()
+    registry_complete: bool = False
+    @classmethod
+    def local_only(cls, *, releases: list[dict[str, Any]] | None = None) -> "VerifiedHistory":
+        return cls(TRUST_LOCAL, releases=_coerce_releases(releases))
+    @classmethod
+    def from_receipts(cls, receipts: list[dict[str, Any]], *, trust: TrustPolicy, study_id: str, checkpoint: dict[str, Any] | None = None, releases: list[dict[str, Any]] | None = None) -> "VerifiedHistory":
+        rels = _coerce_releases(releases)
+        ok, errs = verify_receipt_chain(receipts, trust=trust, study_id=study_id, checkpoint=checkpoint)
+        if not ok: raise RegistryError("RECEIPT_CHAIN_INVALID", "; ".join(errs))
+        return cls(TRUST_ANCHORED, tuple(dict(r) for r in receipts), dict(checkpoint) if checkpoint else None, rels, checkpoint is not None)
+
+class InMemoryWitness:
+    """Append-only external witness registry enforcing monotonic sequence, global anti-reuse, and idempotency."""
+    def __init__(self, *, signer_id: str, hmac_key: bytes | None = None, sign_fn: Callable[[bytes], str] | None = None, domain: str = DEFAULT_DOMAIN, clock: Callable[[], str] | None = None) -> None:
+        if (hmac_key is None) == (sign_fn is None): raise SchemaError("WITNESS_SIGNER_CONFIG", "supply hmac_key or sign_fn")
+        self.signer_id, self.domain, self._hmac_key, self._sign_fn = _req_id("signer_id", signer_id), _req_id("domain", domain), hmac_key, sign_fn
+        self._clock = clock or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self._logs: dict[str, list[dict[str, Any]]] = {}; self._idem: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._admitted: dict[tuple[str, str], dict[str, Any]] = {}; self._frozen: dict[tuple[str, str], dict[str, Any]] = {}
+        self._acq_looks: dict[tuple[str, str, str], dict[str, Any]] = {}; self._acq_attempts: set[tuple[str, str]] = set()
+        self._fresh_by_study: dict[str, str] = {}; self._fresh_by_sf: dict[tuple[str, str], str] = {}
+        self._acquired_frames: dict[str, tuple[str, str, str]] = {}; self._reserved_frames: dict[str, tuple[str, str]] = {}
+        self._release_counts: dict[tuple[str, str, str, str], int] = {}; self._published: dict[tuple[str, str], str] = {}
+
+    def _sign(self, payload: bytes) -> str:
+        return self._sign_fn(payload) if self._sign_fn is not None else hmac.new(self._hmac_key or b"", payload, hashlib.sha256).hexdigest()
+
+    def _append(self, sid: str, aid: str, et: str, subj: str, ikey: tuple[Any, ...] | None = None) -> dict[str, Any]:
+        log = self._logs.setdefault(sid, [])
+        prev_sha = sha256_bytes(canonical_json_bytes(log[-1])) if log else _ZERO_SHA
+        ts = _req_utc("witnessed_utc", self._clock())
+        if log and ts < log[-1]["witnessed_utc"]: raise RegistryError("NON_MONOTONIC_WITNESS_CLOCK", f"{ts} < {log[-1]['witnessed_utc']}")
+        rec = {"schema": SCHEMA_RECEIPT, "domain": self.domain, "study_id": sid, "attempt_id": aid, "event_type": et,
+               "subject_sha256": subj, "prev_receipt_sha256": prev_sha, "sequence": len(log) + 1, "witnessed_utc": ts, "signer_id": self.signer_id, "signature": ""}
+        rec["signature"] = self._sign(receipt_signing_bytes(rec)); log.append(rec)
+        if ikey is not None: self._idem[ikey] = rec
+        return dict(rec)
+
+    def admit_attempt(self, study_id: str, family_id: str, attempt_id: str, *, sampling_frame_sha256: str, fresh_draw: bool) -> dict[str, Any]:
+        _req_id("study_id", study_id); _req_id("family_id", family_id); _req_id("attempt_id", attempt_id)
+        _req_sha("sampling_frame_sha256", sampling_frame_sha256); _req_bool("fresh_draw", fresh_draw)
+        subj = admission_digest(study_id, family_id, attempt_id, sampling_frame_sha256, fresh_draw)
+        ikey = ("ADMIT", study_id, attempt_id, subj)
+        if ikey in self._idem: return dict(self._idem[ikey])
+        if (study_id, attempt_id) in self._admitted: raise RegistryError("CONFLICTING_ATTEMPT_ADMISSION", attempt_id)
         if fresh_draw:
-            charged_bits = 0.0 if req_bits is None else _require_finite("bits_leaked", req_bits)
+            if (prior := self._fresh_by_study.get(study_id)) is not None and prior != attempt_id: raise RegistryError("DUPLICATE_FRESH_ATTEMPT", f"{study_id}:{prior}")
+            if (prior_sf := self._fresh_by_sf.get((study_id, family_id))) is not None and prior_sf != attempt_id: raise RegistryError("DUPLICATE_FRESH_ATTEMPT", f"{study_id}/{family_id}:{prior_sf}")
+            if (prev := self._acquired_frames.get(sampling_frame_sha256)) is not None and prev[:2] != (study_id, attempt_id):
+                raise RegistryError("REUSED_HOLDOUT", sampling_frame_sha256)
+            if (res := self._reserved_frames.get(sampling_frame_sha256)) is not None and res != (study_id, attempt_id):
+                raise RegistryError("REUSED_HOLDOUT", sampling_frame_sha256)
+        rec = self._append(study_id, attempt_id, "ADMIT", subj, ikey)
+        if fresh_draw:
+            self._fresh_by_study[study_id] = attempt_id; self._fresh_by_sf[(study_id, family_id)] = attempt_id
+            self._reserved_frames[sampling_frame_sha256] = (study_id, attempt_id)
+        self._admitted[(study_id, attempt_id)] = {"family_id": family_id, "sampling_frame_sha256": sampling_frame_sha256, "fresh_draw": fresh_draw}
+        return rec
+
+    def record_freeze(self, plan: dict[str, Any], *, plan_sha256: str) -> dict[str, Any]:
+        validate_plan(plan); _req_sha("plan_sha256", plan_sha256)
+        sid, aid = plan["study_id"], plan["attempt_id"]; ikey = ("FREEZE", sid, aid, plan_sha256)
+        if ikey in self._idem: return dict(self._idem[ikey])
+        if (sid, aid) in self._acq_attempts: raise RegistryError("POST_ACQUISITION_FREEZE", aid)
+        if (sid, aid) in self._frozen: raise RegistryError("CONFLICTING_FREEZE", aid)
+        any_fresh = any(lk["fresh_draw"] for lk in plan["looks"])
+        sf = plan["design"]["sampling_frame_sha256"]
+        if (adm := self._admitted.get((sid, aid))) is not None:
+            if adm != {"family_id": plan["family_id"], "sampling_frame_sha256": sf, "fresh_draw": any_fresh}:
+                raise RegistryError("ADMISSION_FREEZE_MISMATCH", f"plan disagrees with ADMIT for {aid}")
         else:
-            min_bits = float(batch_fold) + math.log2(m_total)
-            if req_bits is None:
-                charged_bits = min_bits
-            else:
-                rb = _require_finite("bits_leaked", req_bits)
-                if rb < 0.0:
-                    raise ValueError(f"Candidate {cid!r} bits_leaked must be non-negative, got {rb}.")
-                if rb < min_bits:
-                    raise ValueError(
-                        f"Candidate {cid!r} bits_leaked ({rb}) is below mandatory fold+arm floor ({min_bits:.4f})."
-                    )
-                charged_bits = rb
+            self.admit_attempt(sid, plan["family_id"], aid, sampling_frame_sha256=sf, fresh_draw=any_fresh)
+        rec = self._append(sid, aid, "FREEZE", plan_sha256, ikey)
+        self._frozen[(sid, aid)] = {"receipt": rec, "sampling_frame_sha256": sf, "looks": {lk["look_id"]: lk["fresh_draw"] for lk in plan["looks"]}}
+        return rec
 
-        cand_max_drift = row["_cand_max_drift"]
-        integrity_failed = row["_integrity_failed"]
-        if is_peek:
-            h_cutoff = None
-            h_sig = None
-        elif integrity_failed:
-            h_cutoff = base_alpha / float(m_total)
-            h_sig = False
-        else:
-            h_info = holm_res[cid]
-            h_cutoff = h_info["holm_cutoff"]
-            h_sig = h_info["significant"]
+    def record_acquisition(self, study_id: str, attempt_id: str, look_id: str, acquisition_sha256: str, *, sampling_frame_sha256: str, fresh_draw: bool) -> dict[str, Any]:
+        _req_id("study_id", study_id); _req_id("attempt_id", attempt_id); _req_id("look_id", look_id)
+        _req_sha("acquisition_sha256", acquisition_sha256); _req_sha("sampling_frame_sha256", sampling_frame_sha256); _req_bool("fresh_draw", fresh_draw)
+        ikey = ("ACQUIRE", study_id, attempt_id, look_id, acquisition_sha256, sampling_frame_sha256, fresh_draw)
+        if ikey in self._idem: return dict(self._idem[ikey])
+        if (frz := self._frozen.get((study_id, attempt_id))) is None: raise RegistryError("ACQUIRE_BEFORE_FREEZE", attempt_id)
+        if sampling_frame_sha256 != frz["sampling_frame_sha256"] or look_id not in frz["looks"] or fresh_draw != frz["looks"][look_id]:
+            raise RegistryError("ACQUISITION_PLAN_MISMATCH", f"look/frame/fresh_draw disagrees with frozen plan for {attempt_id}")
+        if (study_id, attempt_id, look_id) in self._acq_looks: raise RegistryError("DUPLICATE_LOOK", look_id)
+        if fresh_draw and (prev := self._acquired_frames.get(sampling_frame_sha256)) is not None:
+            raise RegistryError("REUSED_HOLDOUT", f"{sampling_frame_sha256} already acquired by {prev}")
+        rec = self._append(study_id, attempt_id, "ACQUIRE", acquisition_sha256, ikey)
+        self._acquired_frames.setdefault(sampling_frame_sha256, (study_id, attempt_id, look_id))
+        self._acq_looks[(study_id, attempt_id, look_id)] = rec; self._acq_attempts.add((study_id, attempt_id)); return rec
 
-        eval_res = evaluate_ratchet(
-            n=row["n"],
-            pos_flips=row["pos_flips"],
-            neg_flips=row["neg_flips"],
-            fold=batch_fold,
-            m_total_arms=m_total,
-            bits_leaked=charged_bits,
-            shared_fixed_control=shared_fixed_control,
-            fresh_draw=fresh_draw,
-            side_effect_drift=row.get("side_effect_drift", 0.0),
-            max_side_effect_drift=cand_max_drift,
-            null_toggle_diff=row.get("null_toggle_diff", 0.0),
-            min_pos_neg_ratio=row.get("min_pos_neg_ratio", 1.5),
-            unscheduled_peek=is_peek,
-            unscheduled_outcomes=row.get("unscheduled_outcomes"),
-            holm_cutoff_override=h_cutoff,
-            holm_sig_override=h_sig,
-        )
+    def record_release(self, study_id: str, attempt_id: str, look_id: str, release_sha256: str, *, alphabet_id: str | None = None, max_count: int | None = None) -> dict[str, Any]:
+        _req_id("study_id", study_id); _req_id("attempt_id", attempt_id); _req_id("look_id", look_id); _req_sha("release_sha256", release_sha256)
+        ikey = ("RELEASE", study_id, attempt_id, look_id, release_sha256)
+        if ikey in self._idem: return dict(self._idem[ikey])
+        if (study_id, attempt_id) not in self._frozen: raise RegistryError("RELEASE_BEFORE_FREEZE", attempt_id)
+        ckey = (study_id, attempt_id, look_id, alphabet_id) if (alphabet_id is not None and max_count is not None) else None
+        cur = self._release_counts.get(ckey, 0) if ckey is not None else 0
+        if ckey is not None and max_count is not None and cur >= max_count:
+            raise RegistryError("RELEASE_COUNT_EXCEEDED", f"{ckey}: {cur} >= {max_count}")
+        rec = self._append(study_id, attempt_id, "RELEASE", release_sha256, ikey)
+        if ckey is not None: self._release_counts[ckey] = cur + 1
+        return rec
 
-        ctx_str = _require_nonempty_str("context", row.get("context", "unspecified_local_context"))
-        record: dict[str, Any] = {
-            "id": cid,
-            "control_baseline": pre_info["control_baseline"],
-            "context": ctx_str,
-            "prereg_title": pre_info["title"],
-            "evaluation": eval_res,
-        }
-        if is_peek and row.get("unscheduled_outcomes") is not None:
-            record["unscheduled_outcomes"] = list(row["unscheduled_outcomes"])
-        if eval_res["bucket"] == "SURVIVED":
-            record["scope_note"] = SURVIVED_SCOPE_NOTE
-            rel = f"survived/{cid}.json"
-            survived_rows.append(record)
-        else:
-            record["mark"] = "[x]"
-            record["x_count"] = 1
-            record["scope_note"] = CONTEXT_FAILED_1X_NOTE
-            rel = f"context_failed_1x/{cid}.json"
-            failed_1x_rows.append(record)
+    def record_publish(self, study_id: str, attempt_id: str, manifest_sha256: str) -> dict[str, Any]:
+        _req_id("study_id", study_id); _req_id("attempt_id", attempt_id); _req_sha("manifest_sha256", manifest_sha256)
+        ikey = ("PUBLISH", study_id, attempt_id, manifest_sha256)
+        if ikey in self._idem: return dict(self._idem[ikey])
+        if (study_id, attempt_id) not in self._acq_attempts: raise RegistryError("PUBLISH_BEFORE_ACQUIRE", attempt_id)
+        if (prev_m := self._published.get((study_id, attempt_id))) is not None and prev_m != manifest_sha256:
+            raise RegistryError("CONFLICTING_OR_EARLY_PUBLISH", f"{attempt_id} already published {prev_m}")
+        rec = self._append(study_id, attempt_id, "PUBLISH", manifest_sha256, ikey)
+        self._published[(study_id, attempt_id)] = manifest_sha256
+        return rec
 
-        payload = (json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
-        staged_files[rel] = payload
-        file_hashes[rel] = _sha256_bytes(payload)
+    def record_cancel(self, study_id: str, attempt_id: str, reason_sha256: str) -> dict[str, Any]:
+        return self._append(_req_id("study_id", study_id), _req_id("attempt_id", attempt_id), "CANCEL", _req_sha("reason_sha256", reason_sha256))
 
-    assert len(survived_rows) + len(failed_1x_rows) == m_total, "Zero file-drawer drop invariant violated."
+    def record_fail(self, study_id: str, attempt_id: str, reason_sha256: str) -> dict[str, Any]:
+        return self._append(_req_id("study_id", study_id), _req_id("attempt_id", attempt_id), "FAIL", _req_sha("reason_sha256", reason_sha256))
 
-    index_bytes = _render_index_markdown(
-        prereg_title=pre_info["title"],
-        control_baseline=pre_info["control_baseline"],
-        locked_max_drift=locked_max_drift,
-        batch_fold=batch_fold,
-        fresh_draw=fresh_draw,
-        shared_fixed_control=shared_fixed_control,
-        m_total=m_total,
-        survived_rows=survived_rows,
-        failed_1x_rows=failed_1x_rows,
-    )
-    staged_files["INDEX.md"] = index_bytes
-    file_hashes["INDEX.md"] = _sha256_bytes(index_bytes)
+    def checkpoint(self, study_id: str) -> dict[str, Any]:
+        log = self._logs.get(study_id, [])
+        if not log: raise RegistryError("EMPTY_STUDY_LOG", study_id)
+        cp = {"schema": SCHEMA_CHECKPOINT, "domain": self.domain, "study_id": study_id, "latest_sequence": log[-1]["sequence"],
+              "receipt_count": len(log), "head_receipt_sha256": sha256_bytes(canonical_json_bytes(log[-1])),
+              "attempt_ids": sorted({r["attempt_id"] for r in log}), "witnessed_utc": log[-1]["witnessed_utc"], "signer_id": self.signer_id, "signature": ""}
+        cp["signature"] = self._sign(checkpoint_signing_bytes(cp)); return cp
 
-    manifest = {
-        "schema": "frm_tools_publish_manifest/v3",
-        "no_human_veto": True,
-        "prereg_title": pre_info["title"],
-        "control_baseline": pre_info["control_baseline"],
-        "max_side_effect_drift": locked_max_drift,
-        "prereg_sha256": _sha256_bytes(prereg_bytes),
-        "input_batch_sha256": _sha256_bytes(batch_bytes),
-        "fold": batch_fold,
-        "fresh_draw": fresh_draw,
-        "shared_fixed_control": shared_fixed_control,
-        "total_candidates": m_total,
-        "survived_ids": [r["id"] for r in survived_rows],
-        "context_failed_1x_ids": [r["id"] for r in failed_1x_rows],
-        "file_sha256": dict(sorted(file_hashes.items())),
-    }
-    return staged_files, manifest
+    def receipts_for_study(self, study_id: str) -> list[dict[str, Any]]: return [dict(r) for r in self._logs.get(study_id, [])]
 
+def verify_receipt_chain(receipts: list[dict[str, Any]], *, trust: TrustPolicy, study_id: str, checkpoint: dict[str, Any] | None = None) -> tuple[bool, list[str]]:
+    if not isinstance(receipts, list) or not receipts: return False, ["WITNESS_RECEIPTS_EMPTY"]
+    errs, prev_sha, prev_ts, seen_attempts = [], _ZERO_SHA, "", set()
+    for idx, rec in enumerate(receipts, start=1):
+        if not trust.verify_receipt(rec): errs.append(f"UNTRUSTED_OR_INVALID_RECEIPT_SEQ_{idx}"); continue
+        if rec["study_id"] != study_id: errs.append(f"RECEIPT_STUDY_MISMATCH_SEQ_{idx}")
+        if rec["sequence"] != idx: errs.append(f"NON_CONTIGUOUS_SEQUENCE_AT_{idx}")
+        if rec["prev_receipt_sha256"] != prev_sha: errs.append(f"BROKEN_HASH_CHAIN_AT_{idx}")
+        if prev_ts and rec["witnessed_utc"] < prev_ts: errs.append(f"NON_MONOTONIC_TIMESTAMP_AT_{idx}")
+        seen_attempts.add(rec["attempt_id"])
+        prev_sha, prev_ts = sha256_bytes(canonical_json_bytes(rec)), rec["witnessed_utc"]
+    if checkpoint is not None:
+        if not trust.verify_checkpoint(checkpoint): errs.append("INVALID_OR_UNTRUSTED_CHECKPOINT")
+        elif (checkpoint["study_id"] != study_id or checkpoint["latest_sequence"] != len(receipts)
+              or checkpoint["receipt_count"] != len(receipts) or checkpoint["head_receipt_sha256"] != prev_sha
+              or checkpoint["attempt_ids"] != sorted(seen_attempts)):
+            errs.append("CHECKPOINT_COMPLETENESS_MISMATCH")
+    return not errs, errs
 
-def publish_bundle(
-    prereg_path: Path,
-    batch_path: Path,
-    out_dir: Path,
+def _audit_attempt_receipts(
+    receipts: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+    *, attempt_id: str, expected_admit_sha: str | None, plan_sha: str, acq_sha: str,
+    manifest_sha: str | None = None, max_acquires: int | None = None, fresh_draw: bool = False,
 ) -> dict[str, Any]:
-    """Deterministically route ALL pre-registered candidate arms into public SURVIVED and 1x buckets.
+    """Strict full-attempt witness lifecycle audit (ADMIT -> FREEZE -> ACQUIRE -> PUBLISH, releases, cancel/fail)."""
+    admits, freezes, acqs, rels, pubs, errs = [], [], [], [], [], []
+    for r in receipts:
+        if r["attempt_id"] != attempt_id: continue
+        et = r["event_type"]
+        if et == "ADMIT": admits.append(r)
+        elif et == "FREEZE": freezes.append(r)
+        elif et == "ACQUIRE": acqs.append(r)
+        elif et == "RELEASE": rels.append(r)
+        elif et == "PUBLISH": pubs.append(r)
+        elif et in ("CANCEL", "FAIL"): errs.append(f"ATTEMPT_CANCELED_OR_FAILED:{et}")
+    if len(admits) != 1: errs.append("ADMIT_MISSING_OR_DUPLICATE")
+    elif expected_admit_sha is not None and admits[0]["subject_sha256"] != expected_admit_sha: errs.append("ADMIT_SUBJECT_MISMATCH")
+    if len(freezes) != 1: errs.append("FREEZE_MISSING_OR_DUPLICATE")
+    elif freezes[0]["subject_sha256"] != plan_sha: errs.append("FREEZE_PLAN_SHA256_MISMATCH")
+    admit_s = admits[0]["sequence"] if len(admits) == 1 else None
+    freeze_s = freezes[0]["sequence"] if (len(freezes) == 1 and freezes[0]["subject_sha256"] == plan_sha) else None
+    freeze_ok = (admit_s is not None and freeze_s is not None and admit_s < freeze_s and "ADMIT_SUBJECT_MISMATCH" not in errs and not any(e.startswith("ATTEMPT_CANCELED") for e in errs))
+    if admit_s is not None and freeze_s is not None and not (admit_s < freeze_s): errs.append("FREEZE_BEFORE_ADMIT")
+    if fresh_draw and len(acqs) > 1: errs.append("MULTIPLE_ACQUIRE_ON_FRESH_DRAW")
+    elif max_acquires is not None and len(acqs) > max_acquires: errs.append("EXCESS_ACQUIRE_RECEIPTS")
+    matched_acqs = []
+    for a in acqs:
+        if freeze_s is not None and a["sequence"] < freeze_s: errs.append("POST_ACQUISITION_FREEZE_ORDER")
+        if a["subject_sha256"] == acq_sha: matched_acqs.append(a)
+    if len(matched_acqs) > 1: errs.append("DUPLICATE_ACQUIRE_RECEIPT")
+    matched_acq = matched_acqs[0] if len(matched_acqs) == 1 else None
+    acq_blockers = {"POST_ACQUISITION_FREEZE_ORDER", "MULTIPLE_ACQUIRE_ON_FRESH_DRAW", "EXCESS_ACQUIRE_RECEIPTS", "DUPLICATE_ACQUIRE_RECEIPT"}
+    acq_ok = (freeze_ok and matched_acq is not None and freeze_s is not None and freeze_s < matched_acq["sequence"] and not (set(errs) & acq_blockers))
+    latest_acq_s = max((a["sequence"] for a in acqs), default=None)
+    if pubs:
+        if latest_acq_s is None or any(p["sequence"] <= latest_acq_s for p in pubs) or len({p["subject_sha256"] for p in pubs}) > 1:
+            errs.append("CONFLICTING_OR_EARLY_PUBLISH")
+    pub_ok = (manifest_sha is not None and acq_ok and latest_acq_s is not None and "CONFLICTING_OR_EARLY_PUBLISH" not in errs
+              and any(p["subject_sha256"] == manifest_sha and p["sequence"] > latest_acq_s for p in pubs))
+    return {"freeze_ok": freeze_ok, "acq_ok": acq_ok, "pub_ok": pub_ok, "matched_acq": matched_acq, "release_receipts": rels, "errors": errs}
 
-    Validates 100% of inputs, builds all payloads in memory, and inspects ALL target paths for
-    symlinks/non-regular types/unexpected subdirectories BEFORE mutating or unlinking a single file.
-    """
-    if not prereg_path.exists() or prereg_path.is_symlink() or not prereg_path.is_file():
-        raise FileNotFoundError(f"Frozen pre-registration regular file not found: {prereg_path}")
-    if not batch_path.exists() or batch_path.is_symlink() or not batch_path.is_file():
-        raise FileNotFoundError(f"Batch results regular file not found: {batch_path}")
+def register_study(plan: dict[str, Any], *, registry: Witness, plan_bytes: bytes | None = None) -> dict[str, Any]:
+    validate_plan(plan)
+    return registry.record_freeze(plan, plan_sha256=sha256_bytes(plan_bytes if plan_bytes is not None else canonical_json_bytes(plan)))
 
-    prereg_bytes = prereg_path.read_bytes()
-    batch_bytes = batch_path.read_bytes()
-    prereg_doc = _strict_json_loads(prereg_bytes.decode("utf-8"))
-    batch_doc = _strict_json_loads(batch_bytes.decode("utf-8"))
+def format_selector_release(alphabet_id: str, symbol: str, allowed_symbols: list[str]) -> bytes:
+    """Constant-size, fixed-format selector-readable payload depending ONLY on (alphabet_id, symbol)."""
+    width = max(len(s.encode("ascii")) for s in allowed_symbols); sb = symbol.encode("ascii")
+    return f"FRM_RELEASE_V2|{alphabet_id}|".encode("ascii") + sb + b" " * (width - len(sb)) + b"\n"
 
-    staged_files, manifest = _compute_bundle_artifacts(prereg_doc, prereg_bytes, batch_doc, batch_bytes)
-    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+def record_release(freeze: dict[str, Any], message: dict[str, Any], *, registry: Witness, plan: dict[str, Any], slot_index: int = 0, selector_dir: Path | None = None, private_dir: Path | None = None, private_record: dict[str, Any] | None = None) -> dict[str, Any]:
+    validate_plan(plan); _validate_receipt(freeze)
+    if freeze["event_type"] != "FREEZE": raise RegistryError("INVALID_FREEZE_RECEIPT", "expected FREEZE")
+    msg = _req_dict("release", message, _K["release"])
+    if msg["schema"] != SCHEMA_RELEASE: raise SchemaError("INVALID_RELEASE_SCHEMA", repr(msg["schema"]))
+    if (msg["study_id"], msg["attempt_id"]) != (plan["study_id"], plan["attempt_id"]): raise ProvenanceError("RELEASE_IDENTITY_MISMATCH", "plan mismatch")
+    if (freeze["study_id"], freeze["attempt_id"]) != (msg["study_id"], msg["attempt_id"]): raise ProvenanceError("RELEASE_FREEZE_MISMATCH", "freeze mismatch")
+    alphas = plan["release_policy"]["alphabets"]
+    lid = _req_id("release.look_id", msg["look_id"])
+    aid = _req_id("release.alphabet_id", msg["alphabet_id"])
+    if aid not in alphas: raise SchemaError("UNKNOWN_RELEASE_ALPHABET", repr(aid))
+    max_cnt = sum(s["count"] for s in plan["release_policy"]["schedule"] if s["look_id"] == lid and s["alphabet_id"] == aid)
+    if max_cnt <= 0: raise ProvenanceError("UNSCHEDULED_RELEASE_CHANNEL", f"({lid},{aid})")
+    sp = alphas[aid]
+    if sp["kind"] == "finite":
+        if not isinstance(msg["symbol"], str) or msg["symbol"] not in sp["symbols"]: raise SchemaError("SYMBOL_NOT_IN_ALPHABET", repr(msg["symbol"]))
+        sel_bytes = format_selector_release(aid, msg["symbol"], sp["symbols"])
+    else:
+        if not isinstance(msg["symbol"], str): raise SchemaError("INVALID_RELEASE_SYMBOL", "must be str")
+        sel_bytes = canonical_json_bytes({"alphabet_id": aid, "symbol": msg["symbol"]}) + b"\n"
+    slot_i = _req_int("slot_index", slot_index, lo=0)
+    if selector_dir is not None: assert_no_symlink_ancestors(selector_dir)
+    if private_dir is not None: assert_no_symlink_ancestors(private_dir)
+    rec = registry.record_release(msg["study_id"], msg["attempt_id"], msg["look_id"], sha256_bytes(canonical_json_bytes(msg)), alphabet_id=aid, max_count=max_cnt)
+    sel_name = f"release_{slot_i:04d}.bin"
+    if selector_dir is not None:
+        selector_dir.mkdir(parents=True, exist_ok=True); _atomic_swap(selector_dir / sel_name, sel_bytes)
+    if private_dir is not None and private_record is not None:
+        private_dir.mkdir(parents=True, exist_ok=True); _atomic_swap(private_dir / f"private_{slot_i:04d}.json", canonical_json_bytes(private_record) + b"\n")
+    return {"receipt": rec, "selector_filename": sel_name, "selector_bytes_len": len(sel_bytes), "selector_sha256": sha256_bytes(sel_bytes)}
 
-    # Pre-flight filesystem safety check BEFORE mutating or unlinking anything
-    allowed_root = {"INDEX.md", "publish_manifest.json", "survived", "context_failed_1x"}
-    if out_dir.is_symlink():
-        raise ValueError(f"Refusing to publish into symlink out_dir: {out_dir}")
-    if out_dir.exists():
-        if not out_dir.is_dir():
-            raise ValueError(f"out_dir exists and is not a directory: {out_dir}")
-        for entry in out_dir.iterdir():
-            if entry.is_symlink():
-                raise ValueError(f"Refusing to publish into directory with symlink: {entry}")
-            if entry.name not in allowed_root:
-                raise ValueError(f"Refusing to publish into dirty out_dir containing unlisted entry: {entry.name!r}")
-    for static_name in ("INDEX.md", "publish_manifest.json"):
-        sp = out_dir / static_name
-        if sp.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlink: {sp}")
-        if sp.exists() and not sp.is_file():
-            raise ValueError(f"Refusing to overwrite non-regular path: {sp}")
 
-    survived_dir = out_dir / "survived"
-    failed_dir = out_dir / "context_failed_1x"
-    to_unlink: list[Path] = []
-    for bdir in (survived_dir, failed_dir):
-        if bdir.is_symlink():
-            raise ValueError(f"Refusing to publish into symlink bucket directory: {bdir}")
-        if bdir.exists():
-            if not bdir.is_dir():
-                raise ValueError(f"Bucket path exists and is not a directory: {bdir}")
-            for child in bdir.iterdir():
-                if child.is_symlink():
-                    raise ValueError(f"Refusing to follow or remove symlink inside bucket: {child}")
-                if child.is_dir():
-                    raise ValueError(f"Unexpected subdirectory inside bucket directory: {child}")
-                if not child.is_file():
-                    raise ValueError(f"Refusing to overwrite or unlink non-regular file inside bucket: {child}")
-                if child.suffix != ".json" or not _CANDIDATE_ID_RE.fullmatch(child.stem):
-                    raise ValueError(f"Refusing to delete unlisted non-candidate file inside bucket: {child.name!r}")
-                to_unlink.append(child)
+# ---- Plan Validation, Provenance Digest & Information Accounting ----
 
-    # All pre-flight checks passed: write atomically first, then remove stale regular files
-    survived_dir.mkdir(parents=True, exist_ok=True)
-    failed_dir.mkdir(parents=True, exist_ok=True)
-    new_paths = {out_dir / rel for rel in staged_files}
+def validate_plan(plan: Any) -> dict[str, Any]:
+    p = _req_dict("plan", plan, _K["plan"])
+    if p["schema"] != SCHEMA_PLAN: raise SchemaError("INVALID_PLAN_SCHEMA", repr(p["schema"]))
+    for k in ("study_id", "family_id", "attempt_id"): _req_id(f"plan.{k}", p[k])
+    ctrl = _req_id("plan.control_id", p["control_id"], arm=True)
+    _req_sha("plan.protocol_sha256", p["protocol_sha256"]); _req_sha("plan.scorer_sha256", p["scorer_sha256"])
+    arms = p["arms"]
+    if not isinstance(arms, list) or not arms: raise SchemaError("INVALID_ARMS", "non-empty list required")
+    seen_low: set[str] = set()
+    for a in arms:
+        aid = _req_id("plan.arm", a, arm=True)
+        if aid.lower() == ctrl.lower() or aid.lower() in seen_low: raise SchemaError("DUPLICATE_OR_CONTROL_ARM", aid)
+        seen_low.add(aid.lower())
+    m_sha = p["model_sha256_by_arm"]
+    if not isinstance(m_sha, dict) or set(m_sha) != set(arms): raise SchemaError("MODEL_SHA_KEYS_MISMATCH", "keys != plan.arms")
+    for k, v in m_sha.items(): _req_sha(f"model_sha256_by_arm[{k}]", v)
 
-    for rel, payload in staged_files.items():
-        _atomic_write_bytes(out_dir / rel, payload)
-    _atomic_write_bytes(out_dir / "publish_manifest.json", manifest_bytes)
-    for stale in to_unlink:
-        if stale not in new_paths:
-            stale.unlink()
+    des = _req_dict("plan.design", p["design"], _K["design"], _K["design_opt"])
+    if not isinstance(des["unit_kind"], str) or not des["unit_kind"].strip(): raise SchemaError("INVALID_UNIT_KIND", "empty")
+    _req_sha("design.sampling_frame_sha256", des["sampling_frame_sha256"]); _req_sha("design.acquisition_policy_sha256", des["acquisition_policy_sha256"])
+    if des["cluster_policy"] not in ("reject_repeats", "clustered_exploratory"): raise SchemaError("INVALID_CLUSTER_POLICY", repr(des["cluster_policy"]))
+    if des["weighting"] != "equal": raise SchemaError("UNSUPPORTED_WEIGHTING", repr(des["weighting"]))
+    _req_bool("design.shared_control", des["shared_control"])
+    if "exact_mcnemar_cap" in des: _req_int("design.exact_mcnemar_cap", des["exact_mcnemar_cap"], lo=1, hi=MAX_EXACT_CAP)
+    if "beyond_exact_policy" in des and des["beyond_exact_policy"] not in ("certified_interval", "unsupported"): raise SchemaError("INVALID_BEYOND_EXACT_POLICY", repr(des["beyond_exact_policy"]))
+    if "expected_unit_ids" in des:
+        eu = des["expected_unit_ids"]
+        if not isinstance(eu, list) or not eu: raise SchemaError("INVALID_EXPECTED_UNIT_IDS", "non-empty unique list")
+        clean_eu = [_req_id("expected_unit_id", u) for u in eu]
+        if len(set(clean_eu)) != len(clean_eu): raise SchemaError("INVALID_EXPECTED_UNIT_IDS", "duplicate expected_unit_id")
 
-    return {**manifest, "manifest_sha256": _sha256_bytes(manifest_bytes)}
+    cs = _req_dict("plan.confirm_slot", p["confirm_slot"], _K["cs"]); _req_bool("cs.enabled", cs["enabled"])
+    min_u = _req_int("cs.min_independent_units", cs["min_independent_units"], lo=1)
+    if cs["enabled"] and min_u < MIN_CONFIRM_UNITS: raise SchemaError("CONFIRM_MIN_UNITS_TOO_LOW", f"{min_u} < {MIN_CONFIRM_UNITS}")
+    can = _req_int("cs.max_alpha_num", cs["max_alpha_num"], lo=1); cad = _req_int("cs.max_alpha_den", cs["max_alpha_den"], lo=can + 1)
+    confirm_alpha = Fraction(can, cad)
 
+    looks = p["looks"]
+    if not isinstance(looks, list) or not looks: raise SchemaError("INVALID_LOOKS", "non-empty list required")
+    seen_l, seen_o, tot_a, fresh_cnt = set(), set(), Fraction(0), 0
+    for lk in looks:
+        ld = _req_dict("plan.look", lk, _K["look"])
+        lid, oi = _req_id("look.look_id", ld["look_id"]), _req_int("look.order", ld["order"], lo=1)
+        if lid in seen_l or oi in seen_o: raise SchemaError("DUPLICATE_LOOK_OR_ORDER", f"{lid}/{oi}")
+        seen_l.add(lid); seen_o.add(oi)
+        if not isinstance(ld["arms"], list) or not ld["arms"]: raise SchemaError("INVALID_LOOK_ARMS", lid)
+        clean_la = [_req_id(f"look[{lid}].arm", a, arm=True) for a in ld["arms"]]
+        if len(set(clean_la)) != len(clean_la) or not set(clean_la).issubset(set(arms)): raise SchemaError("INVALID_LOOK_ARMS", lid)
+        if ld["method"] not in ("fixed_exact_mcnemar", "sequential_martingale_bet") or ld["peek_policy"] not in ("fixed_end", "sequential_witnessed") or ((ld["method"] == "fixed_exact_mcnemar") != (ld["peek_policy"] == "fixed_end")):
+            raise SchemaError("LOOK_METHOD_PEEK_MISMATCH", lid)
+        _req_int("look.expected_n", ld["expected_n"], lo=1, hi=MAX_SAFE_INT)
+        if _req_bool("look.fresh_draw", ld["fresh_draw"]): fresh_cnt += 1
+        an = _req_int("look.alpha_num", ld["alpha_num"], lo=1); ad = _req_int("look.alpha_den", ld["alpha_den"], lo=an + 1)
+        tot_a += Fraction(an, ad)
+    if tot_a >= Fraction(1): raise SchemaError("TOTAL_ALPHA_EXCEEDS_ONE", str(tot_a))
+    if fresh_cnt > 1: raise SchemaError("MULTIPLE_FRESH_DRAW_LOOKS", f"found {fresh_cnt} fresh_draw looks")
+    if fresh_cnt == 1 and len(looks) > 1: raise SchemaError("FRESH_DRAW_MUST_BE_SINGLE_LOOK", "fresh_draw plan cannot include additional looks on the same frame")
+    if fresh_cnt == 1 and cs["enabled"] and tot_a > confirm_alpha: raise SchemaError("CONFIRM_ALPHA_EXCEEDED", f"{tot_a} > {confirm_alpha}")
+
+    rp = _req_dict("plan.release_policy", p["release_policy"], _K["rp"])
+    _req_int("rp.extra_selection_choices", rp["extra_selection_choices"], lo=1, hi=MAX_SAFE_INT)
+    if not isinstance(rp["alphabets"], dict) or not isinstance(rp["schedule"], list): raise SchemaError("INVALID_RELEASE_POLICY", "bad types")
+    for aid, sp in rp["alphabets"].items():
+        _req_id("alphabet_id", aid)
+        if not isinstance(sp, dict) or sp.get("kind") not in ("finite", "unbounded_free_text"): raise SchemaError("INVALID_ALPHABET_SPEC", repr(aid))
+        if sp["kind"] == "finite":
+            _req_dict(f"alphabet[{aid}]", sp, frozenset({"kind", "symbols"}))
+            syms = sp["symbols"]
+            if not isinstance(syms, list) or not syms: raise SchemaError("INVALID_ALPHABET_SYMBOLS", repr(aid))
+            cleaned = [_req_symbol(f"alphabet[{aid}][{i}]", s) for i, s in enumerate(syms)]
+            if len(set(cleaned)) != len(cleaned): raise SchemaError("DUPLICATE_ALPHABET_SYMBOLS", repr(aid))
+        else: _req_dict(f"alphabet[{aid}]", sp, frozenset({"kind"}))
+    for se in rp["schedule"]:
+        sd = _req_dict("schedule_entry", se, frozenset({"look_id", "alphabet_id", "count"}))
+        slid, said = _req_id("schedule.look_id", sd["look_id"]), _req_id("schedule.alphabet_id", sd["alphabet_id"])
+        if slid not in seen_l or said not in rp["alphabets"]: raise SchemaError("INVALID_SCHEDULE_REF", str(sd))
+        _req_int("schedule.count", sd["count"], lo=1, hi=MAX_RELEASE_COUNT)
+
+    inv = _req_dict("plan.invariants", p["invariants"], _K["inv"])
+    for k in ("max_side_effect_drift", "max_null_toggle_diff", "min_pos_neg_ratio"): _req_finite(f"inv.{k}", inv[k], non_neg=True)
+    _req_bool("inv.gate_on_pos_neg_ratio", inv["gate_on_pos_neg_ratio"])
+    if not isinstance(inv["extra_invariants"], list): raise SchemaError("INVALID_EXTRA_INVARIANTS", "list required")
+    seen_m = {"side_effect_drift", "null_toggle_diff"}
+    for ex in inv["extra_invariants"]:
+        ed = _req_dict("extra_inv", ex, frozenset({"metric_id", "max_abs"})); mid = _req_id("extra.metric_id", ed["metric_id"])
+        if mid in seen_m: raise SchemaError("DUPLICATE_INVARIANT_METRIC", mid)
+        seen_m.add(mid); _req_finite(f"extra[{mid}].max_abs", ed["max_abs"], non_neg=True)
+    return p
+
+def acquisition_digest(batch: dict[str, Any], sampling_frame_sha256: str) -> str:
+    return sha256_bytes(canonical_json_bytes({"study_id": batch["study_id"], "attempt_id": batch["attempt_id"], "look_id": batch["look_id"], "sampling_frame_sha256": sampling_frame_sha256,
+        "pairs": [[p["arm_id"], p["unit_id"], p["cluster_id"], p["acquisition_seq"], p["control"], p["treated"]] for p in batch["pairs"]]}))
+
+def compute_information_bound(plan: dict[str, Any], look: dict[str, Any], extra_releases: tuple[dict[str, Any], ...] = ()) -> tuple[float | None, int | str | None]:
+    """Log2-native predeclared release accounting (zero exponent DoS; accounts for finite extra_releases)."""
+    rp, alphas, lk_ord = plan["release_policy"], plan["release_policy"]["alphabets"], {lk["look_id"]: lk["order"] for lk in plan["looks"]}
+    bits = 0.0; sched_counts: dict[tuple[str, str], int] = {}; factors: list[tuple[int, int]] = []
+    for entry in rp["schedule"]:
+        if lk_ord[entry["look_id"]] > look["order"]: continue
+        sp = alphas[entry["alphabet_id"]]
+        if sp["kind"] == "unbounded_free_text": return None, None
+        sz, cnt = len(sp["symbols"]), entry["count"]
+        bits += cnt * math.log2(sz); factors.append((sz, cnt))
+        sched_counts[(entry["look_id"], entry["alphabet_id"])] = sched_counts.get((entry["look_id"], entry["alphabet_id"]), 0) + cnt
+    seen_extra: dict[tuple[str, str], int] = {}
+    for idx, rel in enumerate(extra_releases):
+        msg = _req_dict(f"extra_releases[{idx}]", rel, _K["release"])
+        if msg["schema"] != SCHEMA_RELEASE: raise SchemaError("INVALID_RELEASE_SCHEMA", repr(msg["schema"]))
+        if (msg["study_id"], msg["attempt_id"]) != (plan["study_id"], plan["attempt_id"]): raise ProvenanceError("RELEASE_IDENTITY_MISMATCH", f"extra_releases[{idx}] identity mismatch")
+        lid = _req_id(f"extra_releases[{idx}].look_id", msg["look_id"])
+        if lid not in lk_ord: raise SchemaError("UNKNOWN_LOOK_ID", repr(lid))
+        aid = _req_id(f"extra_releases[{idx}].alphabet_id", msg["alphabet_id"])
+        if aid not in alphas: raise SchemaError("UNKNOWN_RELEASE_ALPHABET", repr(aid))
+        sp = alphas[aid]
+        if sp["kind"] == "unbounded_free_text": return None, None
+        if not isinstance(msg["symbol"], str) or msg["symbol"] not in sp["symbols"]: raise SchemaError("INVALID_RELEASE_SYMBOL", f"{msg['symbol']!r} not in {aid}")
+        key = (lid, aid); seen_extra[key] = seen_extra.get(key, 0) + 1
+    for (lid, aid), cnt in seen_extra.items():
+        excess = cnt - sched_counts.get((lid, aid), 0)
+        if excess > 0:
+            sz = len(alphas[aid]["symbols"]); bits += excess * math.log2(sz); factors.append((sz, excess))
+    if rp["extra_selection_choices"] > 1:
+        bits += math.log2(rp["extra_selection_choices"]); factors.append((rp["extra_selection_choices"], 1))
+    if bits <= 53.0:
+        sup_k: int | str = 1
+        for sz, cnt in factors: sup_k *= sz ** cnt
+    else:
+        sup_k = f"2^{bits:.6f}"
+    return bits, sup_k
+
+
+# ---- Core Public Evaluator: evaluate_family ----
+
+def evaluate_family(plan: dict[str, Any], batch: dict[str, Any], *, history: VerifiedHistory | None = None, plan_bytes: bytes | None = None, batch_bytes: bytes | None = None) -> dict[str, Any]:
+    """Fail-closed full-family evaluator requiring unit-level paired provenance & measured invariants."""
+    validate_plan(plan)
+    b = _req_dict("batch", batch, _K["batch"])
+    if b["schema"] != SCHEMA_BATCH: raise SchemaError("INVALID_BATCH_SCHEMA", repr(b["schema"]))
+    plan_sha = sha256_bytes(plan_bytes if plan_bytes is not None else canonical_json_bytes(plan))
+    batch_sha = sha256_bytes(batch_bytes if batch_bytes is not None else canonical_json_bytes(batch))
+    if (b["study_id"], b["attempt_id"]) != (plan["study_id"], plan["attempt_id"]): raise ProvenanceError("BATCH_IDENTITY_MISMATCH", "identity mismatch")
+    if _req_sha("batch.plan_sha256", b["plan_sha256"]) != plan_sha: raise ProvenanceError("PLAN_SHA256_MISMATCH", "plan hash mismatch")
+
+    looks = {lk["look_id"]: lk for lk in plan["looks"]}
+    batch_lid = _req_id("batch.look_id", b["look_id"])
+    if batch_lid not in looks: raise SchemaError("UNKNOWN_LOOK_ID", repr(batch_lid))
+    look = looks[batch_lid]; look_arms, look_arm_set = list(look["arms"]), set(look["arms"])
+
+    if _req_sha("batch.scorer_sha256", b["scorer_sha256"]) != plan["scorer_sha256"]: raise ProvenanceError("SCORER_SHA256_MISMATCH", "scorer mismatch")
+    bm = b["model_sha256_by_arm"]
+    if not isinstance(bm, dict) or set(bm) != look_arm_set: raise ProvenanceError("MODEL_ARTIFACT_ARM_MISMATCH", "arm key mismatch")
+    for aid in look_arms:
+        if _req_sha(f"batch.model[{aid}]", bm[aid]) != plan["model_sha256_by_arm"][aid]: raise ProvenanceError("MODEL_ARTIFACT_SHA256_MISMATCH", aid)
+    if b["peek_mode"] != look["peek_policy"]: raise ProvenanceError("PEEK_MODE_MISMATCH", f"{b['peek_mode']} != {look['peek_policy']}")
+
+    pairs = b["pairs"]
+    if not isinstance(pairs, list) or not pairs: raise SchemaError("EMPTY_PAIRS", "pairs required")
+    exp_units = set(plan["design"]["expected_unit_ids"]) if "expected_unit_ids" in plan["design"] else None
+    pairs_by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in look_arms}
+    seen_au: set[tuple[str, str]] = set()
+    for idx, row in enumerate(pairs):
+        pd = _req_dict(f"pairs[{idx}]", row, _K["pair"]); aid = _req_id(f"pairs[{idx}].arm_id", pd["arm_id"], arm=True)
+        if aid not in look_arm_set: raise SchemaError("NONMEMBER_ARM", aid)
+        uid, cid = _req_id(f"pairs[{idx}].unit_id", pd["unit_id"]), _req_id(f"pairs[{idx}].cluster_id", pd["cluster_id"])
+        if uid.lower() == "unknown" or cid.lower() == "unknown" or (exp_units is not None and uid not in exp_units): raise ProvenanceError("UNKNOWN_UNIT_ID", f"{uid}/{cid}")
+        seq = _req_int(f"pairs[{idx}].acquisition_seq", pd["acquisition_seq"], lo=1)
+        ctrl, trt = _req_bin(f"pairs[{idx}].control", pd["control"]), _req_bin(f"pairs[{idx}].treated", pd["treated"])
+        if (aid, uid) in seen_au: raise ProvenanceError("DUPLICATE_ARM_UNIT", f"({aid},{uid})")
+        seen_au.add((aid, uid)); pairs_by_arm[aid].append({"arm_id": aid, "unit_id": uid, "cluster_id": cid, "acquisition_seq": seq, "control": ctrl, "treated": trt})
+    for aid in look_arms:
+        if len(pairs_by_arm[aid]) != look["expected_n"]: raise ProvenanceError("UNIT_COVERAGE_MISMATCH", f"{aid}: {len(pairs_by_arm[aid])} != {look['expected_n']}")
+
+    if plan["design"]["shared_control"]:
+        ref_ctrl = {p["unit_id"]: p["control"] for p in pairs_by_arm[look_arms[0]]}
+        for aid in look_arms[1:]:
+            if {p["unit_id"]: p["control"] for p in pairs_by_arm[aid]} != ref_ctrl: raise ProvenanceError("SHARED_CONTROL_PARITY_FAILED", aid)
+        rz_width, dep_scope = 1, "width_1_verified_shared_control"
+    else: rz_width, dep_scope = 2, "width_2_paired_difference"
+
+    if look["method"] == "sequential_martingale_bet":
+        for aid in look_arms:
+            prev_seq = 0
+            for p in pairs_by_arm[aid]:
+                if p["acquisition_seq"] <= prev_seq: raise ProvenanceError("OUT_OF_ORDER_ACQUISITION_SEQ", f"{aid}:{p['acquisition_seq']}<={prev_seq}")
+                prev_seq = p["acquisition_seq"]
+
+    acq_sha = acquisition_digest(b, plan["design"]["sampling_frame_sha256"])
+
+    # Validate batch.acquisition_receipt strictly even in local mode
+    if b["acquisition_receipt"] is not None:
+        ar = _validate_receipt(b["acquisition_receipt"])
+        if ar["event_type"] != "ACQUIRE" or ar["study_id"] != plan["study_id"] or ar["attempt_id"] != plan["attempt_id"] or ar["subject_sha256"] != acq_sha:
+            raise RegistryError("BATCH_ACQUISITION_RECEIPT_MISMATCH", "batch.acquisition_receipt identity/subject mismatch")
+
+    meas_list = b["invariant_measurements"]
+    if not isinstance(meas_list, list): raise SchemaError("INVALID_MEASUREMENTS", "list required")
+    inv_spec = plan["invariants"]
+    mandatory = ["side_effect_drift", "null_toggle_diff"] + [ex["metric_id"] for ex in inv_spec["extra_invariants"]]
+    allowed_metrics = frozenset(mandatory)
+    meas_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for idx, m in enumerate(meas_list):
+        md = _req_dict(f"meas[{idx}]", m, _K["meas"]); aid = _req_id(f"meas[{idx}].arm_id", md["arm_id"], arm=True)
+        if aid not in look_arm_set: raise SchemaError("NONMEMBER_ARM", aid)
+        mid = _req_id(f"meas[{idx}].metric_id", md["metric_id"])
+        if mid not in allowed_metrics: raise SchemaError("UNDECLARED_INVARIANT_METRIC", repr(mid))
+        val, esha = _req_finite(f"meas[{idx}].value", md["value"]), _req_sha(f"meas[{idx}].evidence_sha256", md["evidence_sha256"])
+        if (aid, mid) in meas_map: raise ProvenanceError("DUPLICATE_INVARIANT_MEASUREMENT", f"({aid},{mid})")
+        meas_map[(aid, mid)] = {"value": val, "evidence_sha256": esha}
+    for aid in look_arms:
+        for mid in mandatory:
+            if (aid, mid) not in meas_map: raise ProvenanceError("MISSING_MANDATORY_INVARIANT", f"({aid},{mid})")
+
+    hist = history if history is not None else VerifiedHistory.local_only()
+    if hist.trust_scope == TRUST_ANCHORED:
+        any_fresh = any(lk["fresh_draw"] for lk in plan["looks"])
+        exp_admit = admission_digest(plan["study_id"], plan["family_id"], plan["attempt_id"], plan["design"]["sampling_frame_sha256"], any_fresh)
+        audit = _audit_attempt_receipts(hist.receipts, attempt_id=plan["attempt_id"], expected_admit_sha=exp_admit, plan_sha=plan_sha, acq_sha=acq_sha, max_acquires=len(plan["looks"]), fresh_draw=any_fresh)
+        if audit["errors"]: raise RegistryError(audit["errors"][0], "; ".join(audit["errors"]))
+        if not audit["freeze_ok"]: raise RegistryError("FREEZE_NOT_WITNESSED", "requires ADMIT -> FREEZE")
+        if not audit["acq_ok"]: raise RegistryError("ACQUISITION_NOT_WITNESSED_AFTER_FREEZE", "requires ACQUIRE after FREEZE")
+        if b["acquisition_receipt"] is None or not strict_json_equal(b["acquisition_receipt"], audit["matched_acq"]):
+            raise RegistryError("BATCH_ACQUISITION_RECEIPT_MISMATCH", "batch.acquisition_receipt must match authenticated ACQUIRE receipt")
+        if look["fresh_draw"] and (audit["release_receipts"] or hist.releases):
+            raise RegistryError("FRESH_DRAW_CONTAMINATED_BY_RELEASE", "fresh draw cannot have prior RELEASE receipts")
+        if audit["release_receipts"]:
+            rec_counts = Counter(rr["subject_sha256"] for rr in audit["release_receipts"])
+            known_counts = Counter(sha256_bytes(canonical_json_bytes(r)) for r in hist.releases)
+            if any(known_counts[sha] < cnt for sha, cnt in rec_counts.items()):
+                raise RegistryError("RELEASE_RECEIPT_COUNT_MISMATCH", "hist.releases missing one or more witnessed RELEASE receipts")
+        trust_scope: Literal["local_integrity_only", "externally_anchored"] = TRUST_ANCHORED
+        cannot_verify = ["unobserved_pilots_outside_registered_witness_system"]
+    else:
+        if look["fresh_draw"] and hist.releases: raise RegistryError("FRESH_DRAW_CONTAMINATED_BY_RELEASE", "fresh draw cannot have prior releases")
+        trust_scope, cannot_verify = TRUST_LOCAL, ["freeze_timestamp_not_externally_witnessed", "prior_unrecorded_attempts_unknowable"]
+
+    info_bits, support_k = compute_information_bound(plan, look, hist.releases)
+    if look["fresh_draw"] and info_bits not in (None, 0.0): raise ProvenanceError("FRESH_DRAW_NONZERO_RELEASE_BITS", str(info_bits))
+
+    exact_cap, beyond_pol = plan["design"].get("exact_mcnemar_cap", DEFAULT_EXACT_CAP), plan["design"].get("beyond_exact_policy", "certified_interval")
+    alpha_look, m_full = Fraction(look["alpha_num"], look["alpha_den"]), len(plan["arms"])
+    pre, fixed_tails = {}, {}
+    for aid in look_arms:
+        ap = pairs_by_arm[aid]; raw_n, indep_c = len(ap), len({p["cluster_id"] for p in ap})
+        pos = sum(1 for p in ap if p["control"] == 0 and p["treated"] == 1)
+        neg = sum(1 for p in ap if p["control"] == 1 and p["treated"] == 0)
+        delta, invs, fails = (pos - neg) / float(raw_n), {mid: meas_map[(aid, mid)] for mid in mandatory}, []
+        if abs(invs["side_effect_drift"]["value"]) > inv_spec["max_side_effect_drift"]: fails.append("SIDE_EFFECT_DRIFT_EXCEEDED")
+        if abs(invs["null_toggle_diff"]["value"]) > inv_spec["max_null_toggle_diff"]: fails.append("NULL_TOGGLE_DIFF_EXCEEDED")
+        for ex in inv_spec["extra_invariants"]:
+            if abs(invs[ex["metric_id"]]["value"]) > ex["max_abs"]: fails.append(f"EXTRA_INVARIANT_EXCEEDED:{ex['metric_id']}")
+        if delta <= 0.0: fails.append("NON_POSITIVE_NET_DELTA")
+        if inv_spec["gate_on_pos_neg_ratio"] and neg > 0 and (pos / neg) < inv_spec["min_pos_neg_ratio"]: fails.append("POS_NEG_RATIO_BELOW_GATE")
+        pre[aid] = {"raw_n": raw_n, "indep_c": indep_c, "clustered": indep_c < raw_n, "pos": pos, "neg": neg, "delta": delta, "invs": invs, "fails": fails}
+        if look["method"] == "fixed_exact_mcnemar" and indep_c == raw_n and not fails and info_bits is not None:
+            fixed_tails[aid] = mcnemar_tail(pos, neg, exact_cap=exact_cap, beyond_exact_policy=beyond_pol)
+
+    holm_map = holm_bonferroni_exact(fixed_tails, alpha_look, family_size=m_full) if fixed_tails else {}
+    cs, confirm_alpha, arm_results = plan["confirm_slot"], Fraction(plan["confirm_slot"]["max_alpha_num"], plan["confirm_slot"]["max_alpha_den"]), {}
+    for aid in sorted(look_arms):
+        st = pre[aid]; rz = russo_zou_expectation_bound(st["raw_n"], info_bits, width=rz_width)
+        reasons, tail_o, holm_o, eproc_o, qa_disp = list(st["fails"]), None, None, None, None
+        if st["clustered"]:
+            verdict = "REJECTED_CLUSTERED_UNITS" if plan["design"]["cluster_policy"] == "reject_repeats" else "EXPLORATORY_CLUSTERED_UNITS"
+            bucket, qa_disp = "QA_NON_CONFIRMATORY", verdict; reasons.append(f"CLUSTER_REPEATS_DETECTED:raw={st['raw_n']},clusters={st['indep_c']}")
+        elif info_bits is None:
+            verdict = qa_disp = "EXPLORATORY_UNBOUNDED_CHANNEL"; bucket = "QA_NON_CONFIRMATORY"; reasons.append("UNBOUNDED_RELEASE_CHANNEL_DISABLES_ADAPTIVE_INFERENCE")
+        elif st["fails"]: verdict, bucket = "FAIL_INVARIANT", "CONTEXT_FAILED_1X"
+        elif look["method"] == "fixed_exact_mcnemar":
+            tail_o, holm_o = fixed_tails[aid], holm_map[aid]; ds = holm_o["decision_status"]
+            if ds in ("unsupported_beyond_exact_bound", "straddling_interval_inconclusive"):
+                verdict = "UNSUPPORTED_BEYOND_EXACT_BOUND" if ds == "unsupported_beyond_exact_bound" else "INCONCLUSIVE_STRADDLING_INTERVAL"
+                bucket, qa_disp = "QA_NON_CONFIRMATORY", verdict; reasons.append(ds.upper())
+            elif holm_o["significant"] and rz["bound"] is not None and st["delta"] >= rz["bound"]:
+                can_confirm = (trust_scope == TRUST_ANCHORED and hist.registry_complete and cs["enabled"] and look["fresh_draw"]
+                               and len(plan["looks"]) == 1 and m_full == 1 and len(look_arms) == 1 and info_bits == 0.0
+                               and st["indep_c"] >= cs["min_independent_units"] and alpha_look <= confirm_alpha)
+                verdict = "PASS_CONFIRMED_RELEASE" if can_confirm else ("PASS_SCREEN_ANCHORED" if trust_scope == TRUST_ANCHORED else "PASS_LOCAL_ONLY")
+                if verdict == "PASS_LOCAL_ONLY": reasons.append("LOCAL_INTEGRITY_ONLY_CANNOT_CONFIRM_RELEASE")
+                bucket = "SURVIVED"
+            else:
+                verdict, bucket = "IN_THE_FUZZ", "CONTEXT_FAILED_1X"
+                if not holm_o["significant"]: reasons.append(f"STAT_GATE_NOT_CLEARED:{ds}")
+                if rz["bound"] is None or st["delta"] < rz["bound"]: reasons.append("BELOW_RUSSO_ZOU_EXPECTATION_SCREEN")
+        else:
+            eproc_o = martingale_bet_evalue([1 if p["treated"] == 1 else 0 for p in pairs_by_arm[aid] if p["control"] != p["treated"]], alpha=alpha_look / m_full)
+            if eproc_o["rejects_null"] and rz["bound"] is not None and st["delta"] >= rz["bound"]:
+                verdict, bucket = ("PASS_SCREEN_ANCHORED" if trust_scope == TRUST_ANCHORED else "PASS_LOCAL_ONLY"), "SURVIVED"
+                reasons.append("SEQUENTIAL_LOOK_CANNOT_PROMOTE_TO_CONFIRMED_RELEASE")
+            else:
+                verdict, bucket = "IN_THE_FUZZ", "CONTEXT_FAILED_1X"
+                if not eproc_o["rejects_null"]: reasons.append("SEQUENTIAL_EPROCESS_NOT_CLEARED")
+                if rz["bound"] is None or st["delta"] < rz["bound"]: reasons.append("BELOW_RUSSO_ZOU_EXPECTATION_SCREEN")
+        arm_results[aid] = {"arm_id": aid, "raw_unit_count": st["raw_n"], "independent_cluster_count": st["indep_c"], "independent_unit_count": st["indep_c"],
+                            "pos_flips": st["pos"], "neg_flips": st["neg"], "net_delta": st["delta"], "inference_method": look["method"],
+                            "p_interval_or_fraction": tail_o, "holm": holm_o, "eprocess": eproc_o, "expected_bias_bound": rz,
+                            "invariants": st["invs"], "verdict": verdict, "bucket": bucket, "qa_disposition": qa_disp, "reasons": reasons, "certifies_zero_unknowns": False}
+    return {"schema": SCHEMA_RESULT, "study_id": plan["study_id"], "family_id": plan["family_id"], "attempt_id": plan["attempt_id"],
+            "look_id": look["look_id"], "plan_sha256": plan_sha, "batch_sha256": batch_sha, "acquisition_sha256": acq_sha,
+            "trust_scope": trust_scope, "what_cannot_be_verified": cannot_verify, "dependence_scope": dep_scope,
+            "information_bound_bits": info_bits, "transcript_support_size": support_k,
+            "alpha_spent": {"numerator": str(alpha_look.numerator), "denominator": str(alpha_look.denominator)},
+            "full_family_size": m_full, "arms": arm_results, "certifies_zero_unknowns": False}
+
+
+# ---- Bundle Publishing & Multi-Flag Verification ----
+
+def _render_index_md(result: dict[str, Any]) -> bytes:
+    lines = [f"# FRM v0.2 Bundle — {result['study_id']} / {result['attempt_id']} / {result['look_id']}", "",
+             f"- **Trust scope:** `{result['trust_scope']}` | **Dependence:** `{result['dependence_scope']}` | **Bits:** `{result['information_bound_bits']}`",
+             "- **Certifies zero unknowns:** `false`", "", "| Arm | Bucket | Verdict | Raw N | Indep Clusters | Net Delta |", "|---|---|---|---:|---:|---:|"]
+    for aid in sorted(result["arms"]):
+        ar = result["arms"][aid]
+        lines.append(f"| `{aid}` | `{ar['bucket']}` | `{ar['verdict']}` | {ar['raw_unit_count']} | {ar['independent_cluster_count']} | {ar['net_delta']:+.6f} |")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+def _build_bundle_payloads(result: dict[str, Any]) -> tuple[dict[str, bytes], dict[str, Any], bytes]:
+    staged: dict[str, bytes] = {"family_result.json": canonical_json_bytes(result) + b"\n"}
+    fhashes: dict[str, str] = {"family_result.json": sha256_bytes(staged["family_result.json"])}
+    surv, fail, qa = [], [], []
+    for aid in sorted(result["arms"]):
+        ar = result["arms"][aid]
+        rec: dict[str, Any] = {"arm_id": aid, "study_id": result["study_id"], "attempt_id": result["attempt_id"], "look_id": result["look_id"], "trust_scope": result["trust_scope"], "evaluation": ar}
+        if ar["bucket"] == "SURVIVED": rel = f"survived/{aid}.json"; surv.append(aid)
+        elif ar["bucket"] == "QA_NON_CONFIRMATORY": rel = f"qa_non_confirmatory/{aid}.json"; qa.append(aid)
+        else: rec["mark"], rec["x_count"] = "[x]", 1; rel = f"context_failed_1x/{aid}.json"; fail.append(aid)
+        staged[rel] = canonical_json_bytes(rec) + b"\n"; fhashes[rel] = sha256_bytes(staged[rel])
+    staged["INDEX.md"] = _render_index_md(result); fhashes["INDEX.md"] = sha256_bytes(staged["INDEX.md"])
+    manifest = {"schema": SCHEMA_BUNDLE, "study_id": result["study_id"], "family_id": result["family_id"], "attempt_id": result["attempt_id"],
+                "look_id": result["look_id"], "plan_sha256": result["plan_sha256"], "batch_sha256": result["batch_sha256"],
+                "acquisition_sha256": result["acquisition_sha256"], "trust_scope": result["trust_scope"],
+                "survived_ids": surv, "context_failed_1x_ids": fail, "qa_non_confirmatory_ids": qa, "file_sha256": dict(sorted(fhashes.items()))}
+    return staged, manifest, canonical_json_bytes(manifest) + b"\n"
+
+def publish_bundle(result: dict[str, Any], *, store: BundleStore, registry: Witness | None = None, inject_crash_after: int | None = None) -> dict[str, Any]:
+    if not isinstance(result, dict) or result.get("schema") != SCHEMA_RESULT or result.get("trust_scope") not in (TRUST_LOCAL, TRUST_ANCHORED):
+        raise SchemaError("INVALID_RESULT_FOR_PUBLISH", "expected valid frm/family_result/4")
+    if registry is not None and result["trust_scope"] != TRUST_ANCHORED:
+        raise RegistryError("LOCAL_BUNDLE_CANNOT_ISSUE_PUBLISH_RECEIPT", "local_integrity_only result cannot register an external PUBLISH receipt")
+    staged, manifest, m_bytes = _build_bundle_payloads(result)
+    gen_name, gen_dir = store.commit_generation(staged, m_bytes, inject_crash_after=inject_crash_after)
+    m_sha = sha256_bytes(m_bytes)
+    pub_rec = registry.record_publish(result["study_id"], result["attempt_id"], m_sha) if registry is not None else None
+    return {"generation": gen_name, "generation_dir": str(gen_dir), "manifest_sha256": m_sha, "manifest": manifest, "publish_receipt": pub_rec}
+
+def _scan_inventory(gen_dir: Path, expected: set[str], *, expected_uid: int | None = None) -> list[str]:
+    """Fail-closed inventory scan executed strictly BEFORE reading any payload bytes."""
+    errs, found, allowed = [], set(), {"survived", "context_failed_1x", "qa_non_confirmatory"}
+    try:
+        with os.scandir(gen_dir) as it:
+            root_ents = sorted(it, key=lambda e: e.name)
+        for ent in root_ents:
+            if ent.is_symlink(): errs.append(f"SYMLINK_FORBIDDEN:{ent.name}")
+            elif ent.is_dir(follow_symlinks=False):
+                if ent.name not in allowed: errs.append(f"UNEXPECTED_SUBDIR:{ent.name}"); continue
+                with os.scandir(ent.path) as sub_it:
+                    sub_ents = sorted(sub_it, key=lambda e: e.name)
+                for sub in sub_ents:
+                    rel = f"{ent.name}/{sub.name}"
+                    if sub.is_symlink(): errs.append(f"SYMLINK_FORBIDDEN:{rel}")
+                    elif not sub.is_file(follow_symlinks=False): errs.append(f"NON_REGULAR_FILE:{rel}")
+                    elif expected_uid is not None and sub.stat(follow_symlinks=False).st_uid != expected_uid: errs.append(f"UNOWNED_FILE_UID:{rel}")
+                    else: found.add(rel)
+            elif ent.is_file(follow_symlinks=False):
+                if expected_uid is not None and ent.stat(follow_symlinks=False).st_uid != expected_uid: errs.append(f"UNOWNED_FILE_UID:{ent.name}")
+                else: found.add(ent.name)
+            else: errs.append(f"NON_REGULAR_FILE:{ent.name}")
+    except OSError as exc: return [f"INVENTORY_SCAN_ERROR:{exc}"]
+    if extra := sorted(found - expected): errs.append(f"UNOWNED_OR_UNLISTED_FILES:{','.join(extra)}")
+    if missing := sorted(expected - found): errs.append(f"MISSING_MANIFEST_FILES:{','.join(missing)}")
+    return errs
 
 def verify_bundle(
-    bundle_dir: Path,
-    prereg_path: Path,
-    *,
-    batch_path: Path | None = None,
-    expected_manifest_sha256: str | None = None,
+    bundle_dir: Path, prereg_path: Path, *,
+    batch_path: Path | None = None, receipts: list[dict[str, Any]] | None = None,
+    trust: TrustPolicy | None = None, checkpoint: dict[str, Any] | None = None,
+    releases: list[dict[str, Any]] | None = None, expected_manifest_sha256: str | None = None,
+    require: Literal["local", "release"] = "local", expected_uid: int | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed verifier checking pre-registration parity, Holm/ratchet consistency, and zero file-drawer drops.
+    """Fail-closed verifier returning the exact 11-flag verification struct (zero unhandled crashes)."""
+    if require not in ("local", "release"): raise SchemaError("INVALID_REQUIRE_MODE", repr(require))
+    local_errors: list[str] = []; pin_errors: list[str] = []; rel_errors: list[str] = []
+    local_ok = recomputed_ok = pin_ok = freeze_ok = acq_ok = pub_ok = reg_ok = False
+    manifest_trust_scope: str | None = None; has_confirmed_verdict = False
 
-    Threat-model note: local SHA-256 + full bundle recomputation catches accidental omissions,
-    post-publish deletions, unregistered arms, multiplicity evasion, and record/INDEX spoofing.
-    Against an adversary with full local write access, supply an externally anchored
-    `expected_manifest_sha256` (and frozen `prereg_path` / `batch_path`).
-    """
-    errors: list[str] = []
-    manifest_sha256: str | None = None
-    prereg_doc: dict[str, Any] | None = None
-    prereg_bytes: bytes | None = None
-    pre_info: dict[str, Any] | None = None
-
+    def _out() -> dict[str, Any]:
+        all_errors = local_errors + pin_errors + rel_errors
+        rel_ok = (local_ok and recomputed_ok and freeze_ok and acq_ok and pub_ok and reg_ok
+                  and manifest_trust_scope == TRUST_ANCHORED and not all_errors)
+        cannot = ([] if freeze_ok else ["freeze_timestamp_not_externally_witnessed"]) + ([] if reg_ok else ["prior_unrecorded_attempts_unknowable"])
+        if rel_ok: cannot.append("unobserved_pilots_outside_registered_witness_system")
+        elif manifest_trust_scope == TRUST_ANCHORED or has_confirmed_verdict: cannot.append("unverified_anchored_or_confirmed_claim")
+        return {"local_bundle_consistent": local_ok, "recomputed_from_batch": recomputed_ok, "supplied_pin_matches": pin_ok,
+                "freeze_witnessed": freeze_ok, "acquisition_order_verified": acq_ok, "publication_witnessed": pub_ok,
+                "registry_complete": reg_ok, "release_verified": rel_ok, "trust_scope": TRUST_ANCHORED if rel_ok else TRUST_LOCAL,
+                "what_cannot_be_verified": cannot, "errors": all_errors}
     try:
-        if bundle_dir.is_symlink():
-            return {"verified": False, "errors": ["BUNDLE_DIR_SYMLINK_FORBIDDEN"]}
-        bundle_root = bundle_dir.resolve(strict=True)
-        if not bundle_root.is_dir():
-            return {"verified": False, "errors": ["BUNDLE_DIR_NOT_A_DIRECTORY"]}
-    except (OSError, ValueError, UnicodeError) as exc:
-        return {"verified": False, "errors": [f"BUNDLE_DIR_INVALID: {exc}"]}
+        full_bdir = assert_no_symlink_ancestors(bundle_dir)
+        if not full_bdir.exists() or not stat.S_ISDIR(os.lstat(full_bdir).st_mode): local_errors.append("BUNDLE_DIR_INVALID"); return _out()
+        gen_dir = BundleStore(full_bdir).current_generation() if (full_bdir / "CURRENT").exists() else full_bdir
+        if gen_dir is None: local_errors.append("CURRENT_POINTER_MISSING"); return _out()
+        m_bytes = safe_read_bytes(gen_dir / "publish_manifest.json", expected_uid=expected_uid); m_sha = sha256_bytes(m_bytes)
+        manifest = _req_dict("manifest", strict_json_loads(m_bytes), _K["manifest"])
+        if manifest["schema"] != SCHEMA_BUNDLE or manifest["trust_scope"] not in (TRUST_LOCAL, TRUST_ANCHORED) or not isinstance(manifest["file_sha256"], dict):
+            raise SchemaError("INVALID_BUNDLE_MANIFEST", repr(manifest.get("schema")))
+        manifest_trust_scope = manifest["trust_scope"]
+    except (FRMError, OSError) as exc:
+        local_errors.append(f"{getattr(exc, 'code', 'BUNDLE_IO_ERROR')}:{getattr(exc, 'detail', exc)}"); return _out()
 
-    manifest_path = bundle_root / "publish_manifest.json"
-    try:
-        if not manifest_path.exists() or manifest_path.is_symlink() or not manifest_path.is_file():
-            return {"verified": False, "errors": ["MANIFEST_MISSING_OR_NOT_REGULAR_FILE"]}
-        manifest_bytes = manifest_path.read_bytes()
-        manifest_sha256 = _sha256_bytes(manifest_bytes)
-        manifest = _strict_json_loads(manifest_bytes.decode("utf-8"))
-    except Exception as exc:
-        return {"verified": False, "errors": [f"MANIFEST_PARSE_ERROR: {exc}"]}
-
-    if not isinstance(manifest, dict) or manifest.get("schema") != "frm_tools_publish_manifest/v3":
-        return {"verified": False, "errors": ["MANIFEST_INVALID_SCHEMA"]}
-
-    expected_manifest_keys = {
-        "schema", "no_human_veto", "prereg_title", "control_baseline", "max_side_effect_drift",
-        "prereg_sha256", "input_batch_sha256", "fold", "fresh_draw", "shared_fixed_control",
-        "total_candidates", "survived_ids", "context_failed_1x_ids", "file_sha256",
-    }
-    if set(manifest.keys()) != expected_manifest_keys:
-        errors.append("MANIFEST_UNEXPECTED_OR_MISSING_KEYS")
-
-    for sha_k in ("prereg_sha256", "input_batch_sha256"):
-        sv = manifest.get(sha_k)
-        if not isinstance(sv, str) or not _SHA256_HEX_RE.match(sv):
-            errors.append(f"INVALID_MANIFEST_{sha_k.upper()}")
-
+    # Check optional pin strictly (lowercase 64-hex) WITHOUT short-circuiting local_bundle_consistent
     if expected_manifest_sha256 is not None:
-        if not isinstance(expected_manifest_sha256, str) or manifest_sha256 != expected_manifest_sha256.lower():
-            errors.append("MANIFEST_EXTERNAL_ANCHOR_MISMATCH")
+        if not isinstance(expected_manifest_sha256, str) or not _SHA_RE.match(expected_manifest_sha256):
+            pin_errors.append("SUPPLIED_PIN_INVALID_FORMAT")
+        elif m_sha == expected_manifest_sha256: pin_ok = True
+        else: pin_errors.append("SUPPLIED_PIN_MISMATCH")
 
-    if manifest.get("no_human_veto") is not True:
-        errors.append("NO_HUMAN_VETO_FLAG_NOT_TRUE")
-
-    # Strict type validation on manifest scalar fields
-    total_candidates = manifest.get("total_candidates")
-    if type(total_candidates) is not int or total_candidates < 1:
-        errors.append("INVALID_TOTAL_CANDIDATES_TYPE_OR_VALUE")
-        total_candidates_out: int | None = None
-    else:
-        total_candidates_out = total_candidates
-
-    m_fold = manifest.get("fold")
-    if type(m_fold) is not int or m_fold not in (1, 2, 3):
-        errors.append("INVALID_MANIFEST_FOLD")
-        m_fold = None
-    m_fresh = manifest.get("fresh_draw")
-    if not isinstance(m_fresh, bool):
-        errors.append("INVALID_MANIFEST_FRESH_DRAW_TYPE")
-        m_fresh = None
-    m_shared = manifest.get("shared_fixed_control")
-    if not isinstance(m_shared, bool):
-        errors.append("INVALID_MANIFEST_SHARED_CONTROL_TYPE")
-        m_shared = None
-    if m_fresh is True and total_candidates_out is not None and total_candidates_out != 1:
-        errors.append("FRESH_DRAW_REQUIRES_SINGLE_CANDIDATE")
-
-    # 1. Verify frozen pre-registration file & manifest metadata parity
-    try:
-        prereg_ok = prereg_path.exists() and (not prereg_path.is_symlink()) and prereg_path.is_file()
-    except (OSError, ValueError, UnicodeError) as exc:
-        prereg_ok = False
-        errors.append(f"PREREG_ACCESS_ERROR: {exc}")
-    if not prereg_ok:
-        if not any(e.startswith("PREREG_ACCESS_ERROR") for e in errors):
-            errors.append("PREREG_MISSING_OR_NOT_REGULAR_FILE")
-    else:
-        try:
-            prereg_bytes = prereg_path.read_bytes()
-            prereg_doc = _strict_json_loads(prereg_bytes.decode("utf-8"))
-            if _sha256_bytes(prereg_bytes) != manifest.get("prereg_sha256"):
-                errors.append("PREREG_SHA256_MISMATCH")
-            pre_info = _validate_prereg(prereg_doc)
-            if manifest.get("prereg_title") != pre_info["title"]:
-                errors.append("MANIFEST_PREREG_TITLE_MISMATCH")
-            if manifest.get("control_baseline") != pre_info["control_baseline"]:
-                errors.append("MANIFEST_CONTROL_BASELINE_MISMATCH")
-            if not _strict_json_equal(manifest.get("max_side_effect_drift"), pre_info["max_side_effect_drift"]):
-                errors.append("MANIFEST_MAX_DRIFT_MISMATCH")
-        except Exception as exc:
-            errors.append(f"PREREG_INVALID: {exc}")
-
-    # 2. Verify bucket ID lists
-    survived_ids = manifest.get("survived_ids")
-    failed_ids = manifest.get("context_failed_1x_ids")
-    if (
-        not isinstance(survived_ids, list)
-        or not isinstance(failed_ids, list)
-        or not all(isinstance(x, str) and _CANDIDATE_ID_RE.match(x) for x in survived_ids)
-        or not all(isinstance(x, str) and _CANDIDATE_ID_RE.match(x) for x in failed_ids)
-    ):
-        errors.append("INVALID_BUCKET_ID_LISTS")
-        survived_ids = []
-        failed_ids = []
-
-    if len(set(survived_ids)) != len(survived_ids):
-        errors.append("DUPLICATE_SURVIVED_IDS")
-    if survived_ids != sorted(survived_ids):
-        errors.append("UNSORTED_SURVIVED_IDS")
-    if len(set(failed_ids)) != len(failed_ids):
-        errors.append("DUPLICATE_CONTEXT_FAILED_1X_IDS")
-    if failed_ids != sorted(failed_ids):
-        errors.append("UNSORTED_CONTEXT_FAILED_1X_IDS")
-    if set(survived_ids) & set(failed_ids):
-        errors.append("OVERLAPPING_BUCKET_IDS")
-    if total_candidates_out is not None and (len(survived_ids) + len(failed_ids) != total_candidates_out):
-        errors.append("CANDIDATE_COUNT_MISMATCH_POSSIBLE_FILE_DRAWER_DROP")
-
-    if pre_info is not None:
-        expected_arms = set(pre_info["arms"])
-        actual_arms = set(survived_ids) | set(failed_ids)
-        if actual_arms != expected_arms:
-            errors.append(
-                f"PREREG_ARM_PARITY_MISMATCH: missing={sorted(expected_arms - actual_arms)}, "
-                f"extra={sorted(actual_arms - expected_arms)}"
-            )
-
-    # 3. Verify exact expected file set, SHA-256 digests, and load all records
-    file_hashes = manifest.get("file_sha256")
-    if not isinstance(file_hashes, dict):
-        errors.append("INVALID_FILE_SHA256_MAP")
-        file_hashes = {}
-
-    expected_rels = (
-        {"INDEX.md"}
-        | {f"survived/{cid}.json" for cid in survived_ids}
-        | {f"context_failed_1x/{cid}.json" for cid in failed_ids}
+    # Validate required manifest bucket lists & exact required file_sha256 set BEFORE inventory scan
+    fmap: dict[str, Any] = manifest["file_sha256"]
+    s_ids, f_ids, q_ids = manifest["survived_ids"], manifest["context_failed_1x_ids"], manifest["qa_non_confirmatory_ids"]
+    buckets_valid = (
+        all(isinstance(xs, list) and all(isinstance(x, str) and bool(_ARM_RE.match(x)) for x in xs) and xs == sorted(set(xs)) for xs in (s_ids, f_ids, q_ids))
+        and len(set(s_ids) | set(f_ids) | set(q_ids)) == len(s_ids) + len(f_ids) + len(q_ids) and (len(s_ids) + len(f_ids) + len(q_ids)) >= 1
     )
-    if set(file_hashes.keys()) != expected_rels:
-        errors.append(
-            f"MANIFEST_FILE_SET_MISMATCH: missing={sorted(expected_rels - set(file_hashes.keys()))}, "
-            f"unexpected={sorted(set(file_hashes.keys()) - expected_rels)}"
-        )
+    if not buckets_valid: local_errors.append("INVALID_MANIFEST_BUCKET_LISTS"); return _out()
+    expected_payloads = {"family_result.json", "INDEX.md"} | {f"survived/{x}.json" for x in s_ids} | {f"context_failed_1x/{x}.json" for x in f_ids} | {f"qa_non_confirmatory/{x}.json" for x in q_ids}
+    if not ({"family_result.json", "INDEX.md"} <= set(fmap)): local_errors.append("MISSING_REQUIRED_BUNDLE_FILE"); return _out()
+    if set(fmap) != expected_payloads: local_errors.append("MANIFEST_FILE_SET_MISMATCH"); return _out()
 
-    loaded_records: dict[str, tuple[str, dict[str, Any]]] = {}
-    actual_index_bytes: bytes | None = None
-    for rel, expected_sha in file_hashes.items():
-        if not isinstance(rel, str) or "\x00" in rel:
-            errors.append(f"PATH_TRAVERSAL_REJECTED: {rel!r}")
-            continue
-        try:
-            rel.encode("utf-8", errors="strict")
-        except UnicodeEncodeError:
-            errors.append(f"INVALID_UNICODE_PATH: {rel!r}")
-            continue
-        if Path(rel).is_absolute() or ".." in Path(rel).parts:
-            errors.append(f"PATH_TRAVERSAL_REJECTED: {rel!r}")
-            continue
-        fp = bundle_root / rel
-        try:
-            if fp.is_symlink():
-                errors.append(f"SYMLINK_FORBIDDEN: {rel}")
-                continue
-            resolved = fp.resolve(strict=True)
-            if not resolved.is_relative_to(bundle_root) or not resolved.is_file():
-                errors.append(f"OUT_OF_ROOT_OR_NOT_FILE: {rel}")
-                continue
-            raw_bytes = resolved.read_bytes()
-        except (OSError, ValueError, UnicodeError) as exc:
-            errors.append(f"FILE_ACCESS_ERROR:{rel}:{exc}")
-            continue
-        if _sha256_bytes(raw_bytes) != expected_sha:
-            errors.append(f"SHA256_MISMATCH: {rel}")
-            continue
-        if rel == "INDEX.md":
-            actual_index_bytes = raw_bytes
-        elif rel.endswith(".json") and (rel.startswith("survived/") or rel.startswith("context_failed_1x/")):
+    # INVENTORY CHECK STRICTLY BEFORE READING ANY PAYLOAD FILE BYTES
+    if inv_errs := _scan_inventory(gen_dir, set(fmap) | {"publish_manifest.json"}, expected_uid=expected_uid):
+        local_errors.extend(inv_errs); return _out()
+
+    plan_doc, plan_bytes = None, None
+    try:
+        plan_bytes = safe_read_bytes(prereg_path); plan_doc = validate_plan(strict_json_loads(plan_bytes))
+        if sha256_bytes(plan_bytes) != manifest["plan_sha256"]: local_errors.append("PLAN_SHA256_MISMATCH")
+    except (FRMError, OSError) as exc: local_errors.append(f"PLAN_ERROR:{getattr(exc, 'code', exc)}")
+
+    loaded: dict[str, bytes] = {}
+    for rel, exp_sha in sorted(fmap.items()):
+        try: raw = safe_read_bytes(gen_dir / rel, expected_uid=expected_uid)
+        except (FRMError, OSError) as exc: local_errors.append(f"PAYLOAD_READ_ERROR:{rel}:{getattr(exc, 'code', exc)}"); continue
+        if not isinstance(exp_sha, str) or sha256_bytes(raw) != exp_sha: local_errors.append(f"SHA256_MISMATCH:{rel}")
+        else: loaded[rel] = raw
+
+    if not local_errors:
+        if "family_result.json" not in loaded or "INDEX.md" not in loaded:
+            local_errors.append("MISSING_REQUIRED_BUNDLE_FILE")
+        else:
             try:
-                doc = _strict_json_loads(raw_bytes.decode("utf-8"))
-                loaded_records[rel] = (Path(rel).stem, doc)
-            except Exception as exc:
-                errors.append(f"RECORD_PARSE_ERROR:{rel}:{exc}")
+                s_res = strict_json_loads(loaded["family_result.json"])
+                if not isinstance(s_res, dict) or s_res.get("schema") != SCHEMA_RESULT or s_res.get("certifies_zero_unknowns") is not False or not isinstance(s_res.get("arms"), dict):
+                    local_errors.append("STORED_RESULT_POLICY_VIOLATION")
+                else:
+                    has_confirmed_verdict = any(isinstance(a, dict) and a.get("verdict") == "PASS_CONFIRMED_RELEASE" for a in s_res["arms"].values())
+                    if s_res.get("trust_scope") == TRUST_LOCAL and has_confirmed_verdict:
+                        local_errors.append("LOCAL_RESULT_SPOOFED_CONFIRMED_RELEASE")
+                    if plan_doc is not None:
+                        looks_map = {lk["look_id"]: lk for lk in plan_doc["looks"]}
+                        lid = s_res.get("look_id")
+                        plan_id_ok = (
+                            (s_res.get("study_id"), s_res.get("family_id"), s_res.get("attempt_id")) == (plan_doc["study_id"], plan_doc["family_id"], plan_doc["attempt_id"])
+                            and (manifest["study_id"], manifest["family_id"], manifest["attempt_id"]) == (plan_doc["study_id"], plan_doc["family_id"], plan_doc["attempt_id"])
+                            and isinstance(lid, str) and lid in looks_map and manifest["look_id"] == lid
+                            and set(s_res["arms"]) == set(looks_map[lid]["arms"])
+                            and (set(s_ids) | set(f_ids) | set(q_ids)) == set(looks_map[lid]["arms"])
+                        )
+                        if not plan_id_ok: local_errors.append("PLAN_RESULT_IDENTITY_MISMATCH")
+                    exp_staged, exp_man, _ = _build_bundle_payloads(s_res)
+                    if not strict_json_equal(exp_man, manifest): local_errors.append("STORED_MANIFEST_SELF_CONSISTENCY_MISMATCH")
+                    for rel, exp_b in exp_staged.items():
+                        if loaded.get(rel) != exp_b: local_errors.append(f"STORED_PAYLOAD_MISMATCH:{rel}")
+            except (FRMError, KeyError, TypeError, ValueError) as exc:
+                local_errors.append(f"STORED_RESULT_ERROR:{getattr(exc, 'code', type(exc).__name__)}")
+    local_ok = not local_errors
 
-    # 4. Cross-record Holm recomputation, full field-by-field self-consistency, and INDEX.md verification
-    if (
-        pre_info is not None
-        and total_candidates_out is not None
-        and m_fold is not None
-        and m_fresh is not None
-        and m_shared is not None
-        and len(loaded_records) == total_candidates_out
-    ):
-        base_alpha = FRESH_DRAW_ALPHA if m_fresh else FOLD_ALPHA_BUDGET[m_fold]
-        fixed_p_map: dict[str, float] = {}
-        valid_struct_records: dict[str, tuple[str, dict[str, Any]]] = {}
-        for rel, (expected_cid, doc) in loaded_records.items():
-            if not isinstance(doc, dict) or doc.get("id") != expected_cid:
-                errors.append(f"RECORD_ID_MISMATCH: {rel}")
-                continue
-            if not isinstance(doc.get("context"), str) or not doc["context"].strip() or doc["context"] != doc["context"].strip():
-                errors.append(f"RECORD_INVALID_CONTEXT: {rel}")
-                continue
-            if doc.get("control_baseline") != pre_info["control_baseline"]:
-                errors.append(f"RECORD_CONTROL_BASELINE_MISMATCH: {rel}")
-            if doc.get("prereg_title") != pre_info["title"]:
-                errors.append(f"RECORD_PREREG_TITLE_MISMATCH: {rel}")
-            ev = doc.get("evaluation")
-            if not isinstance(ev, dict):
-                errors.append(f"RECORD_MISSING_EVALUATION: {rel}")
-                continue
-            if not isinstance(ev.get("unscheduled_peek"), bool):
-                errors.append(f"RECORD_INVALID_UNSCHEDULED_PEEK_TYPE: {rel}")
-                continue
-            # Validate exact top-level record keys and scope_note
-            base_keys = {"id", "control_baseline", "context", "prereg_title", "evaluation", "scope_note"}
-            if "unscheduled_outcomes" in doc:
-                if not ev["unscheduled_peek"] or not isinstance(doc["unscheduled_outcomes"], list):
-                    errors.append(f"RECORD_UNEXPECTED_OR_INVALID_UNSCHEDULED_OUTCOMES: {rel}")
-                    continue
-                base_keys.add("unscheduled_outcomes")
-            if rel.startswith("survived/"):
-                expected_doc_keys = base_keys
-                if doc.get("scope_note") != SURVIVED_SCOPE_NOTE:
-                    errors.append(f"RECORD_SCOPE_NOTE_MISMATCH: {rel}")
+    coerced_rels: tuple[dict[str, Any], ...] = ()
+    try: coerced_rels = _coerce_releases(releases)
+    except FRMError as exc: rel_errors.append(f"{exc.code}:{exc.detail}")
+
+    verified_hist: VerifiedHistory | None = None
+    if receipts is not None or trust is not None or checkpoint is not None:
+        if receipts is None or trust is None: rel_errors.append("INCOMPLETE_WITNESS_INPUTS")
+        else:
+            c_ok, c_errs = verify_receipt_chain(receipts, trust=trust, study_id=manifest["study_id"], checkpoint=checkpoint)
+            if not c_ok: rel_errors.extend(c_errs)
             else:
-                expected_doc_keys = base_keys | {"mark", "x_count"}
-                if doc.get("scope_note") != CONTEXT_FAILED_1X_NOTE:
-                    errors.append(f"RECORD_SCOPE_NOTE_MISMATCH: {rel}")
-            if set(doc.keys()) != expected_doc_keys:
-                errors.append(f"RECORD_UNEXPECTED_OR_MISSING_KEYS: {rel}")
-                continue
-            # Enforce exact parameter parity against manifest (blocks per-record parameter forgery)
-            if (
-                type(ev.get("fold")) is not int
-                or ev.get("fold") != m_fold
-                or type(ev.get("m_total_arms")) is not int
-                or ev.get("m_total_arms") != total_candidates_out
-                or ev.get("fresh_draw") is not m_fresh
-                or ev.get("shared_fixed_control") is not m_shared
-            ):
-                errors.append(f"RECORD_MANIFEST_PARAM_MISMATCH: {rel}")
-                continue
-            valid_struct_records[rel] = (expected_cid, doc)
-            if not ev["unscheduled_peek"]:
-                try:
-                    c_drift = _require_finite("side_effect_drift", ev["side_effect_drift"])
-                    c_max = _require_finite("max_side_effect_drift", ev["max_side_effect_drift"])
-                    c_tog = _require_finite("null_toggle_diff", ev["null_toggle_diff"])
-                    if abs(c_drift) <= c_max and abs(c_tog) == 0.0:
-                        fixed_p_map[expected_cid] = exact_mcnemar_p(ev["pos_flips"], ev["neg_flips"])
-                except Exception as exc:
-                    errors.append(f"RECORD_MCNEMAR_ERROR:{rel}:{exc}")
+                reg_ok = checkpoint is not None
+                any_f = any(lk["fresh_draw"] for lk in plan_doc["looks"]) if plan_doc is not None else False
+                exp_admit = (admission_digest(plan_doc["study_id"], plan_doc["family_id"], plan_doc["attempt_id"], plan_doc["design"]["sampling_frame_sha256"], any_f)
+                             if plan_doc is not None else None)
+                audit = _audit_attempt_receipts(receipts, attempt_id=manifest["attempt_id"], expected_admit_sha=exp_admit, plan_sha=manifest["plan_sha256"], acq_sha=manifest["acquisition_sha256"], manifest_sha=m_sha, max_acquires=(len(plan_doc["looks"]) if plan_doc is not None else None), fresh_draw=any_f)
+                freeze_ok, pub_ok = audit["freeze_ok"], audit["pub_ok"]
+                for e in audit["errors"]:
+                    if e not in rel_errors: rel_errors.append(e)
+                if audit["acq_ok"]:
+                    verified_hist = VerifiedHistory(TRUST_ANCHORED, tuple(receipts), checkpoint, coerced_rels, registry_complete=reg_ok)
+                if require == "release":
+                    if not freeze_ok and "FREEZE_NOT_WITNESSED" not in rel_errors: rel_errors.append("FREEZE_NOT_WITNESSED")
+                    if not audit["acq_ok"] and "ACQUISITION_ORDER_NOT_WITNESSED" not in rel_errors: rel_errors.append("ACQUISITION_ORDER_NOT_WITNESSED")
+                    if not pub_ok: rel_errors.append("PUBLICATION_NOT_WITNESSED")
+                    if not reg_ok: rel_errors.append("REGISTRY_CHECKPOINT_MISSING")
+    elif require == "release": rel_errors.append("MISSING_WITNESS_RECEIPTS_AND_TRUST")
 
-        recomputed_holm = holm_bonferroni(fixed_p_map, alpha=base_alpha, family_size=total_candidates_out)
-        verified_survived_rows: list[dict[str, Any]] = []
-        verified_failed_rows: list[dict[str, Any]] = []
-
-        for rel in sorted(valid_struct_records.keys()):
-            expected_cid, doc = valid_struct_records[rel]
-            ev = doc["evaluation"]
-            try:
-                if ev["max_side_effect_drift"] > pre_info["max_side_effect_drift"]:
-                    errors.append(f"RELAXED_MAX_DRIFT_IN_RECORD: {rel}")
-
-                if ev["unscheduled_peek"]:
-                    # Recompute exact e-process and evaluation from persisted sequential outcomes (or None)
-                    recheck = evaluate_ratchet(
-                        n=ev["n"],
-                        pos_flips=ev["pos_flips"],
-                        neg_flips=ev["neg_flips"],
-                        fold=m_fold,
-                        m_total_arms=total_candidates_out,
-                        bits_leaked=ev["bits_charged"],
-                        shared_fixed_control=m_shared,
-                        fresh_draw=m_fresh,
-                        side_effect_drift=ev["side_effect_drift"],
-                        max_side_effect_drift=ev["max_side_effect_drift"],
-                        null_toggle_diff=ev["null_toggle_diff"],
-                        min_pos_neg_ratio=ev["min_pos_neg_ratio"],
-                        unscheduled_peek=True,
-                        unscheduled_outcomes=doc.get("unscheduled_outcomes"),
-                    )
-                    if not _strict_json_equal(recheck, ev):
-                        errors.append(f"RECORD_EVALUATION_MISMATCH: {rel}")
-                else:
-                    if expected_cid in recomputed_holm:
-                        h_info = recomputed_holm[expected_cid]
-                        h_cut = h_info["holm_cutoff"]
-                        h_sig = h_info["significant"]
-                    else:
-                        h_cut = base_alpha / float(total_candidates_out)
-                        h_sig = False
-                    recheck = evaluate_ratchet(
-                        n=ev["n"],
-                        pos_flips=ev["pos_flips"],
-                        neg_flips=ev["neg_flips"],
-                        fold=m_fold,
-                        m_total_arms=total_candidates_out,
-                        bits_leaked=ev["bits_charged"],
-                        shared_fixed_control=m_shared,
-                        fresh_draw=m_fresh,
-                        side_effect_drift=ev["side_effect_drift"],
-                        max_side_effect_drift=ev["max_side_effect_drift"],
-                        null_toggle_diff=ev["null_toggle_diff"],
-                        min_pos_neg_ratio=ev["min_pos_neg_ratio"],
-                        unscheduled_peek=False,
-                        holm_cutoff_override=h_cut,
-                        holm_sig_override=h_sig,
-                    )
-                    if not _strict_json_equal(recheck, ev):
-                        errors.append(f"RECORD_EVALUATION_MISMATCH: {rel}")
-
-                if rel.startswith("survived/"):
-                    if ev.get("bucket") != "SURVIVED" or ev.get("verdict") not in ("PASS_SCREEN", "PASS_CONFIRMED"):
-                        errors.append(f"SPOOFED_SURVIVED_RECORD: {rel}")
-                    verified_survived_rows.append(doc)
-                else:
-                    if (
-                        doc.get("mark") != "[x]"
-                        or type(doc.get("x_count")) is not int
-                        or doc.get("x_count") != 1
-                        or ev.get("bucket") != "CONTEXT_FAILED_1X"
-                        or ev.get("verdict") not in ("FAIL", "IN_THE_FUZZ")
-                    ):
-                        errors.append(f"SPOOFED_OR_UNMARKED_1X_RECORD: {rel}")
-                    verified_failed_rows.append(doc)
-            except Exception as exc:
-                errors.append(f"RECORD_VALIDATION_ERROR:{rel}:{exc}")
-
-        if actual_index_bytes is not None and not errors:
-            try:
-                expected_index_bytes = _render_index_markdown(
-                    prereg_title=pre_info["title"],
-                    control_baseline=pre_info["control_baseline"],
-                    locked_max_drift=pre_info["max_side_effect_drift"],
-                    batch_fold=m_fold,
-                    fresh_draw=m_fresh,
-                    shared_fixed_control=m_shared,
-                    m_total=total_candidates_out,
-                    survived_rows=sorted(verified_survived_rows, key=lambda r: r["id"]),
-                    failed_1x_rows=sorted(verified_failed_rows, key=lambda r: r["id"]),
-                )
-                if actual_index_bytes != expected_index_bytes:
-                    errors.append("INDEX_MD_CONTENT_MISMATCH")
-            except Exception as exc:
-                errors.append(f"INDEX_MD_RENDER_ERROR: {exc}")
-
-    # 5. Fail-closed directory scan (explicit os.scandir — NEVER Path.rglob, which silently swallows PermissionError!)
-    allowed_root_entries = {"publish_manifest.json", "INDEX.md", "survived", "context_failed_1x"}
-    try:
-        with os.scandir(bundle_root) as it_root:
-            root_entries = sorted(it_root, key=lambda e: e.name)
-        for root_entry in root_entries:
-            if root_entry.is_symlink():
-                errors.append(f"SYMLINK_IN_BUNDLE_ROOT: {root_entry.name}")
-            elif root_entry.name not in allowed_root_entries:
-                errors.append(f"UNLISTED_ROOT_ENTRY: {root_entry.name}")
-    except (OSError, ValueError, UnicodeError) as exc:
-        errors.append(f"BUNDLE_ROOT_SCAN_ERROR: {exc}")
-
-    for bucket in ("survived", "context_failed_1x"):
-        bdir = bundle_root / bucket
+    if batch_path is not None and plan_doc is not None and plan_bytes is not None:
         try:
-            if bdir.is_symlink() or not bdir.is_dir():
-                errors.append(f"MISSING_OR_INVALID_BUCKET_DIR: {bucket}")
-                continue
-            with os.scandir(bdir) as it_bucket:
-                bucket_entries = sorted(it_bucket, key=lambda e: e.name)
-            for entry in bucket_entries:
-                rel = f"{bucket}/{entry.name}"
-                if entry.is_symlink():
-                    errors.append(f"SYMLINK_IN_BUCKET: {rel}")
-                elif entry.is_dir(follow_symlinks=False):
-                    errors.append(f"UNEXPECTED_SUBDIR_IN_BUCKET: {rel}")
-                elif not entry.is_file(follow_symlinks=False):
-                    errors.append(f"NON_REGULAR_FILE_IN_BUCKET: {rel}")
-                elif rel not in file_hashes:
-                    errors.append(f"UNLISTED_BUCKET_FILE: {rel}")
-        except (OSError, ValueError, UnicodeError) as exc:
-            errors.append(f"BUCKET_SCAN_ERROR:{bucket}:{exc}")
-
-    # 6. Optional full deterministic recomputation from raw batch JSON with strict JSON type equality
-    recomputed_verified = False
-    if batch_path is not None:
-        try:
-            batch_ok = batch_path.exists() and (not batch_path.is_symlink()) and batch_path.is_file()
-        except (OSError, ValueError, UnicodeError) as exc:
-            batch_ok = False
-            errors.append(f"BATCH_ACCESS_ERROR: {exc}")
-        if not batch_ok:
-            if not any(e.startswith("BATCH_ACCESS_ERROR") for e in errors):
-                errors.append("BATCH_FILE_MISSING_OR_NOT_REGULAR_FILE")
-        elif prereg_doc is not None and prereg_bytes is not None:
-            try:
-                batch_bytes = batch_path.read_bytes()
-                if _sha256_bytes(batch_bytes) != manifest.get("input_batch_sha256"):
-                    errors.append("BATCH_SHA256_MISMATCH")
-                batch_doc = _strict_json_loads(batch_bytes.decode("utf-8"))
-                _, recomputed_manifest = _compute_bundle_artifacts(prereg_doc, prereg_bytes, batch_doc, batch_bytes)
-                if not _strict_json_equal(recomputed_manifest, manifest):
-                    errors.append("DETERMINISTIC_RECOMPUTATION_MISMATCH")
-                else:
-                    recomputed_verified = True
-            except Exception as exc:
-                errors.append(f"BATCH_RECOMPUTE_ERROR: {exc}")
-
-    return {
-        "verified": len(errors) == 0,
-        "manifest_sha256": manifest_sha256,
-        "recomputed_from_batch": recomputed_verified,
-        "total_candidates": total_candidates_out,
-        "survived_count": len(survived_ids),
-        "context_failed_1x_count": len(failed_ids),
-        "errors": errors,
-    }
+            batch_b = safe_read_bytes(batch_path)
+            if sha256_bytes(batch_b) != manifest["batch_sha256"]: rel_errors.append("BATCH_SHA256_MISMATCH")
+            else:
+                re_h = verified_hist if (manifest_trust_scope == TRUST_ANCHORED and verified_hist is not None) else VerifiedHistory(TRUST_LOCAL, releases=coerced_rels)
+                re_res = evaluate_family(plan_doc, strict_json_loads(batch_b), history=re_h, plan_bytes=plan_bytes, batch_bytes=batch_b)
+                if strict_json_equal(_build_bundle_payloads(re_res)[1], manifest):
+                    recomputed_ok = True
+                    if verified_hist is not None and re_res["acquisition_sha256"] == manifest["acquisition_sha256"]: acq_ok = True
+                else: rel_errors.append("BATCH_RECOMPUTATION_MISMATCH")
+        except (FRMError, OSError) as exc: rel_errors.append(f"BATCH_REPLAY_ERROR:{getattr(exc, 'code', exc)}")
+    elif require == "release": rel_errors.append("MISSING_BATCH_FOR_RELEASE_REPLAY")
+    if require == "release" and manifest_trust_scope != TRUST_ANCHORED: rel_errors.append("LOCAL_BUNDLE_CANNOT_PASS_RELEASE_VERIFICATION")
+    return _out()
 
 
-def _parse_binary_csv(raw: str) -> list[int]:
-    if not raw or not raw.strip():
-        return []
-    parts = raw.split(",")
-    out: list[int] = []
-    for idx, tok in enumerate(parts):
-        s = tok.strip()
-        if s not in ("0", "1"):
-            raise ValueError(f"Invalid binary token at position {idx}: {tok!r} (expected '0' or '1').")
-        out.append(int(s))
-    return out
+# ---- Legacy Descriptive Calculator, Read-Only v0.1 Inspector & CLI ----
 
+def legacy_describe(n: int, pos_flips: int, neg_flips: int, *, bits_leaked: float = 0.0, shared_control: bool = False, exact_cap: int = DEFAULT_EXACT_CAP, beyond_exact_policy: Literal["certified_interval", "unsupported"] = "certified_interval") -> dict[str, Any]:
+    """Summary-count-only descriptive calculator (CANNOT emit inferential confirmation)."""
+    n = _req_int("n", n, lo=1, hi=MAX_SAFE_INT)
+    pos_flips, neg_flips = _req_int("pos_flips", pos_flips, lo=0, hi=MAX_SAFE_INT), _req_int("neg_flips", neg_flips, lo=0, hi=MAX_SAFE_INT)
+    if pos_flips + neg_flips > n: raise SchemaError("FLIPS_EXCEED_N", f"{pos_flips}+{neg_flips} > {n}")
+    return {"mode": "descriptive_only", "verdict": "DESCRIPTIVE_ONLY", "inferential_confirmation_allowed": False, "trust_scope": TRUST_LOCAL,
+            "what_cannot_be_verified": ["unit_level_provenance_absent", "freeze_timestamp_not_externally_witnessed", "prior_unrecorded_attempts_unknowable"],
+            "n": n, "pos_flips": pos_flips, "neg_flips": neg_flips, "net_delta": (pos_flips - neg_flips) / float(n),
+            "p_interval_or_fraction": mcnemar_tail(pos_flips, neg_flips, exact_cap=exact_cap, beyond_exact_policy=beyond_exact_policy),
+            "expected_bias_bound": russo_zou_expectation_bound(n, _req_finite("bits_leaked", bits_leaked, non_neg=True), width=1 if _req_bool("shared_control", shared_control) else 2),
+            "certifies_zero_unknowns": False}
 
-def _parse_nonempty_csv(name: str, raw: str, *, allow_empty: bool = False) -> list[str]:
-    if not raw.strip():
-        if allow_empty:
-            return []
-        raise ValueError(f"{name} must not be empty.")
-    out: list[str] = []
-    for idx, tok in enumerate(raw.split(",")):
-        s = tok.strip()
-        if not s:
-            raise ValueError(f"{name} contains an empty token at position {idx}: {raw!r}.")
-        out.append(s)
-    return out
+def inspect_legacy_v01_bundle(bundle_dir: Path, prereg_path: Path) -> dict[str, Any]:
+    m_b, p_b = safe_read_bytes(bundle_dir / "publish_manifest.json"), safe_read_bytes(prereg_path)
+    man, pre = strict_json_loads(m_b), strict_json_loads(p_b)
+    if not isinstance(man, dict) or not isinstance(pre, dict): raise SchemaError("INVALID_LEGACY_JSON", "manifest and prereg must be JSON objects")
+    return {"mode": "descriptive_only", "inferential_confirmation_allowed": False, "trust_scope": TRUST_LOCAL, "legacy_schema": man.get("schema"),
+            "prereg_schema": pre.get("schema"), "prereg_sha256_matches": man.get("prereg_sha256") == sha256_bytes(p_b),
+            "manifest_sha256": sha256_bytes(m_b), "total_candidates": man.get("total_candidates"), "certifies_zero_unknowns": False}
 
+def _load_witness_args(r_p: Path | None, t_p: Path | None, c_p: Path | None, rel_p: Path | None = None) -> tuple[Any, Any, Any, Any]:
+    if (r_p is not None or t_p is not None or c_p is not None) and not (r_p is not None and t_p is not None):
+        raise SchemaError("INCOMPLETE_WITNESS_CLI_ARGS", "Supply both --receipts and --trust together")
+    rels_raw = strict_json_loads(safe_read_bytes(rel_p)) if rel_p else None
+    rels = list(_coerce_releases(rels_raw)) if rel_p is not None else None
+    return (strict_json_loads(safe_read_bytes(r_p)) if r_p else None,
+            TrustPolicy.from_json_doc(strict_json_loads(safe_read_bytes(t_p))) if t_p else None,
+            strict_json_loads(safe_read_bytes(c_p)) if c_p else None, rels)
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="FRM Tools — Falsifiable Research Methodology Ratchet & Publisher")
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="FRM Ratchet v0.2 — Deterministic Fail-Closed Evaluator & Verifier")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    for name, need_store in (("evaluate-family", False), ("publish-bundle", True)):
+        sp = sub.add_parser(name); sp.add_argument("--plan", type=Path, required=True); sp.add_argument("--batch", type=Path, required=True)
+        if need_store: sp.add_argument("--store-dir", type=Path, required=True)
+        for opt in ("--receipts", "--trust", "--checkpoint", "--releases"): sp.add_argument(opt, type=Path, default=None)
+    pv = sub.add_parser("verify-bundle"); pv.add_argument("--bundle-dir", type=Path, required=True); pv.add_argument("--plan", type=Path, required=True)
+    for opt in ("--batch", "--receipts", "--trust", "--checkpoint", "--releases"): pv.add_argument(opt, type=Path, default=None)
+    pv.add_argument("--expected-manifest-sha256", type=str, default=None); pv.add_argument("--require", choices=["local", "release"], default="local")
+    pl = sub.add_parser("legacy-describe")
+    for opt in ("--n", "--pos-flips", "--neg-flips"): pl.add_argument(opt, type=int, default=None)
+    pl.add_argument("--bits-leaked", type=float, default=0.0); pl.add_argument("--shared-control", action="store_true")
+    pl.add_argument("--exact-cap", type=int, default=DEFAULT_EXACT_CAP); pl.add_argument("--beyond-exact-policy", choices=["certified_interval", "unsupported"], default="certified_interval")
+    pl.add_argument("--legacy-bundle-dir", type=Path, default=None); pl.add_argument("--legacy-prereg", type=Path, default=None)
 
-    p_lint = sub.add_parser("lint", help="Evaluate paired outcomes against exact McNemar + alpha-spending/Holm + Russo-Zou")
-    p_lint.add_argument("--n", type=int, required=True, help="Total paired evaluation sample size")
-    p_lint.add_argument("--pos-flips", type=int, required=True, help="Items improved (control wrong -> treatment right)")
-    p_lint.add_argument("--neg-flips", type=int, required=True, help="Items degraded (control right -> treatment wrong)")
-    p_lint.add_argument("--fold", type=int, default=1, choices=[1, 2, 3], help="Adaptive screening fold (1, 2, or 3)")
-    p_lint.add_argument(
-        "--m-total-arms", type=int, default=1,
-        help="Full pre-registered candidate arm family size (never shrink when pruning losing arms)",
-    )
-    p_lint.add_argument("--bits-leaked", type=float, default=None, help="Explicit adaptive bits leaked (>= fold + log2(m))")
-    p_lint.add_argument("--shared-fixed-control", action="store_true", help="Opt in to W=1.0 Russo-Zou floor (shared fixed baseline only)")
-    p_lint.add_argument("--fresh-draw", action="store_true", help="0-bit single-arm confirmation draw (requires n>=500 for PASS_CONFIRMED)")
-    p_lint.add_argument("--side-effect-drift", type=float, default=0.0, help="Observed secondary invariant drift")
-    p_lint.add_argument("--max-drift", type=float, default=0.05, help="Maximum allowed |side_effect_drift|")
-    p_lint.add_argument("--null-toggle-diff", type=float, default=0.0, help="Max absolute output diff with mechanism toggled off")
-    p_lint.add_argument("--unscheduled-peek", action="store_true", help="Mark as optionally stopped / unscheduled peek")
-    p_lint.add_argument("--unscheduled-outcomes", type=str, default=None, help="Sequential comma-separated 0/1 discordant flips")
-
-    p_bet = sub.add_parser("bet", help="Evaluate log-space directional predictable fractional-Kelly e-process (H0: E[X] <= p0)")
-    p_bet.add_argument("--outcomes", type=str, required=True, help="Comma-separated strict 0/1 outcomes in observation order")
-    p_bet.add_argument("--null-p0", type=float, default=0.5, help="Null upper bound E[X] <= p0")
-    p_bet.add_argument("--kelly-fraction", type=float, default=0.5, help="Fractional Kelly cap in (0, 0.5]")
-    p_bet.add_argument("--alpha", type=float, default=0.05, help="Target error rate")
-    p_bet.add_argument(
-        "--no-two-sided-split", action="store_true",
-        help="Use 1/alpha threshold instead of conservative two-sided split 2/alpha for this upper-tail bet",
-    )
-
-    p_pre = sub.add_parser("prereg", help="Write a SHA-256-sealed blind pre-registration JSON")
-    p_pre.add_argument("--out", type=Path, required=True)
-    p_pre.add_argument("--title", type=str, required=True)
-    p_pre.add_argument("--control-baseline", type=str, default="arm0_control", help="Control baseline identifier (excluded from candidate arms)")
-    p_pre.add_argument("--max-drift", type=float, default=0.05, help="Locked maximum |side_effect_drift|")
-    p_pre.add_argument("--pass-criterion", type=str, required=True)
-    p_pre.add_argument("--fail-criterion", type=str, required=True)
-    p_pre.add_argument("--arms", type=str, default="arm1_candidate_a,arm2_candidate_b", help="Comma-separated pre-registered candidate arm ids")
-    p_pre.add_argument("--strata", type=str, default="", help="Optional comma-separated pre-registered mechanistic strata")
-    p_pre.add_argument("--pin", type=Path, action="append", default=[], help="Regular file to pin by SHA-256")
-
-    p_pub = sub.add_parser(
-        "publish",
-        help="Deterministically route ALL pre-registered candidate arms into survived/ and context_failed_1x/ ([x])",
-    )
-    p_pub.add_argument("--prereg", type=Path, required=True, help="Frozen prereg.json from `prereg`")
-    p_pub.add_argument("--batch", type=Path, required=True, help="JSON file with {'fold': 1|2|3, 'candidates': [...]}")
-    p_pub.add_argument("--out-dir", type=Path, required=True, help="Output publish bundle directory")
-
-    p_ver = sub.add_parser("verify-bundle", help="Verify SHA-256 integrity, arm parity, and zero file-drawer drops")
-    p_ver.add_argument("--bundle-dir", type=Path, required=True)
-    p_ver.add_argument("--prereg", type=Path, required=True)
-    p_ver.add_argument("--batch", type=Path, default=None, help="Optional raw batch JSON for full deterministic recomputation")
-    p_ver.add_argument("--expected-manifest-sha256", type=str, default=None, help="Optional externally anchored manifest SHA-256")
-
-    args = ap.parse_args()
-    if args.cmd == "lint":
-        u_seq = _parse_binary_csv(args.unscheduled_outcomes) if args.unscheduled_outcomes is not None else None
-        res = evaluate_ratchet(
-            n=args.n, pos_flips=args.pos_flips, neg_flips=args.neg_flips,
-            fold=args.fold, m_total_arms=args.m_total_arms, bits_leaked=args.bits_leaked,
-            shared_fixed_control=args.shared_fixed_control, fresh_draw=args.fresh_draw,
-            side_effect_drift=args.side_effect_drift, max_side_effect_drift=args.max_drift,
-            null_toggle_diff=args.null_toggle_diff, unscheduled_peek=args.unscheduled_peek,
-            unscheduled_outcomes=u_seq,
-        )
-    elif args.cmd == "bet":
-        seq = _parse_binary_csv(args.outcomes)
-        res = fractional_kelly_betting_evalue(
-            seq, null_p0=args.null_p0, kelly_fraction=args.kelly_fraction,
-            alpha=args.alpha, two_sided_split=(not args.no_two_sided_split),
-        )
-    elif args.cmd == "prereg":
-        res = create_prereg(
-            out_path=args.out, title=args.title, pass_criterion=args.pass_criterion, fail_criterion=args.fail_criterion,
-            arms=_parse_nonempty_csv("arms", args.arms),
-            strata=_parse_nonempty_csv("strata", args.strata, allow_empty=True),
-            artifact_paths=args.pin,
-            control_baseline=args.control_baseline,
-            max_side_effect_drift=args.max_drift,
-        )
-    elif args.cmd == "publish":
-        res = publish_bundle(prereg_path=args.prereg, batch_path=args.batch, out_dir=args.out_dir)
-    else:
-        res = verify_bundle(
-            bundle_dir=args.bundle_dir, prereg_path=args.prereg,
-            batch_path=args.batch, expected_manifest_sha256=args.expected_manifest_sha256,
-        )
-        print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
-        return 0 if res["verified"] else 1
-    print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
-    return 0
-
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd in ("evaluate-family", "publish-bundle"):
+            pb, bb = safe_read_bytes(args.plan), safe_read_bytes(args.batch)
+            p_doc = validate_plan(strict_json_loads(pb))
+            b_doc = strict_json_loads(bb)
+            recs, trust, cp, rels = _load_witness_args(args.receipts, args.trust, args.checkpoint, args.releases)
+            hist = VerifiedHistory.from_receipts(recs, trust=trust, study_id=p_doc["study_id"], checkpoint=cp, releases=rels) if (recs is not None or trust is not None) else VerifiedHistory.local_only(releases=rels)
+            res = evaluate_family(p_doc, b_doc, history=hist, plan_bytes=pb, batch_bytes=bb)
+            out = publish_bundle(res, store=BundleStore(args.store_dir)) if args.cmd == "publish-bundle" else res
+        elif args.cmd == "verify-bundle":
+            recs, trust, cp, rels = _load_witness_args(args.receipts, args.trust, args.checkpoint, args.releases)
+            out = verify_bundle(args.bundle_dir, args.plan, batch_path=args.batch, receipts=recs, trust=trust, checkpoint=cp, releases=rels, expected_manifest_sha256=args.expected_manifest_sha256, require=args.require)
+            print(json.dumps(out, indent=2, sort_keys=True, allow_nan=False))
+            if args.require == "release": return 0 if out["release_verified"] else 1
+            return 0 if (out["local_bundle_consistent"] and (args.expected_manifest_sha256 is None or out["supplied_pin_matches"]) and (args.batch is None or out["recomputed_from_batch"])) else 1
+        elif args.legacy_bundle_dir and args.legacy_prereg:
+            out = inspect_legacy_v01_bundle(args.legacy_bundle_dir, args.legacy_prereg)
+        elif args.n is not None and args.pos_flips is not None and args.neg_flips is not None:
+            out = legacy_describe(args.n, args.pos_flips, args.neg_flips, bits_leaked=args.bits_leaked, shared_control=args.shared_control, exact_cap=args.exact_cap, beyond_exact_policy=args.beyond_exact_policy)
+        else: raise SchemaError("LEGACY_ARGS_REQUIRED", "supply --n/--pos-flips/--neg-flips or --legacy-bundle-dir/--legacy-prereg")
+        print(json.dumps(out, indent=2, sort_keys=True, allow_nan=False))
+        return 0
+    except FRMError as exc:
+        print(json.dumps(exc.to_record(), indent=2, sort_keys=True, allow_nan=False)); return 2
 
 if __name__ == "__main__":
     raise SystemExit(main())
