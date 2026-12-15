@@ -1,18 +1,38 @@
-# AGENT.md — Machine and Operator Contract (FRM Tools v0.3)
+# AGENT.md — Machine and Operator Contract (FRM Tools)
 
-Authoritative files in this release:
+Authoritative files in this repository:
 
 - [frm_ratchet.py](frm_ratchet.py) and [test_frm_ratchet_v02.py](test_frm_ratchet_v02.py)
 - [frm_experiment_gate.py](frm_experiment_gate.py) and [test_frm_experiment_gate.py](test_frm_experiment_gate.py)
 - [frm_review_budget.py](frm_review_budget.py) and [test_frm_review_budget.py](test_frm_review_budget.py)
+- [frm_primitives.py](frm_primitives.py) and [test_frm_primitives.py](test_frm_primitives.py)
+- [SCHEMA.json](primitives/SCHEMA.json), [INDEX.md](primitives/INDEX.md), and [composed_ngrams.jsonl](primitives/ngrams/composed_ngrams.jsonl)
 - [README.md](README.md), [CENTAUR.md](CENTAUR.md), [LICENSE](LICENSE), and [SHA256SUMS.txt](SHA256SUMS.txt)
+
+## Executive Summary
+
+### Categories
+
+- Deterministic runtime and RFC 8259 strict JSON contracts shared across all four tools
+- Statistical evaluation and pre-launch host gating via [frm_ratchet.py](frm_ratchet.py) and [frm_experiment_gate.py](frm_experiment_gate.py)
+- LangSec review-budget and repo-tier enforcement via [frm_review_budget.py](frm_review_budget.py)
+- Anti-sprawl hash-chained primitives ratchet and typed N-gram composer via [frm_primitives.py](frm_primitives.py)
+
+### Facts
+
+- Every module runs on Python `3.10+` standard library under `python3 -B -W error` with zero external packages
+- All JSON parsers reject `NaN`, `Infinity`, duplicate keys, lone UTF-16 surrogates, and nesting depth `> 64`
+- `primitives/` is hard-capped at `11` allowed regular files (`<= 12` ceiling) with zero per-primitive Markdown files
+- All tools exit `0` strictly on pass and `2` fail-closed on contract, integrity, or CLI violations
+
+**Backing Sources:** [README.md](README.md), [CENTAUR.md](CENTAUR.md), [SCHEMA.json](primitives/SCHEMA.json), [INDEX.md](primitives/INDEX.md)
 
 ## 1. Runtime and Determinism Contract
 
 - Python `3.10+` standard library only (tested on Python `3.12`), zero external packages, zero network I/O.
 - All modules and tests execute cleanly under `python3 -B -W error`.
-- Strict RFC 8259 JSON handling across all three tools rejects `NaN`, `Infinity`, `-Infinity`, duplicate object keys, and symlink/path-traversal escapes; `frm_ratchet.py` and `frm_review_budget.py` additionally reject lone UTF-16 surrogates.
-- Epistemic boundary fields by tool: `frm_ratchet.py evaluate-family`, `frm_ratchet.py legacy-describe`, and all `frm_review_budget.py` reports emit `"certifies_zero_unknowns": false`; `frm_ratchet.py publish-bundle` writes `family_result.json` (carrying `"certifies_zero_unknowns": false`) and returns `{generation, generation_dir, manifest_sha256, manifest, publish_receipt}`; `frm_ratchet.py verify-bundle` emits an explicit `what_cannot_be_verified` list (and fails closed if `family_result.json` omits `"certifies_zero_unknowns": false`); `frm_experiment_gate.py` emits `{exit_code, gate, metrics, passed, violations}`.
+- Strict RFC 8259 JSON handling across all four tools rejects `NaN`, `Infinity`, `-Infinity`, duplicate object keys, and symlink/path-traversal escapes; `frm_ratchet.py`, `frm_review_budget.py`, and `frm_primitives.py` additionally reject lone UTF-16 surrogates and NUL bytes.
+- Epistemic boundary fields by tool: `frm_ratchet.py evaluate-family`, `frm_ratchet.py legacy-describe`, `frm_review_budget.py`, and `frm_primitives.py` emit `"certifies_zero_unknowns": false`; `frm_ratchet.py publish-bundle` writes `family_result.json` carrying `"certifies_zero_unknowns": false`; `frm_ratchet.py verify-bundle` emits an explicit `what_cannot_be_verified` list; `frm_experiment_gate.py` emits `{exit_code, gate, metrics, passed, violations}`.
 
 ## 2. `frm_ratchet.py` (v0.2)
 
@@ -29,54 +49,62 @@ CLI subcommands and exit codes:
 
 1. `evaluate-family --plan PLAN --batch BATCH [--receipts FILE --trust FILE] [--checkpoint FILE] [--releases FILE]`
 2. `publish-bundle --plan PLAN --batch BATCH --store-dir DIR [--receipts FILE --trust FILE] [--checkpoint FILE] [--releases FILE]`
-3. `verify-bundle --bundle-dir DIR --plan PLAN [--batch BATCH] [--receipts FILE --trust FILE] [--checkpoint FILE] [--releases FILE] [--expected-manifest-sha256 HEX] [--require local|release]` (`--require release` mandates `--receipts`, `--trust`, `--checkpoint`, and `--batch`, with optional `--releases`).
+3. `verify-bundle --bundle-dir DIR --plan PLAN [--batch BATCH] [--receipts FILE --trust FILE] [--checkpoint FILE] [--releases FILE] [--expected-manifest-sha256 HEX] [--require local|release]`
 4. `legacy-describe (--n N --pos-flips K --neg-flips M [--bits-leaked B] [--shared-control] [--exact-cap C] [--beyond-exact-policy certified_interval|unsupported] | --legacy-bundle-dir DIR --legacy-prereg FILE)`
-5. Exit codes: `0` pass (`verify-bundle` satisfies `--require`), `1` verification mismatch in `verify-bundle`, `2` fail-closed `FRMError` or CLI usage error.
+5. Exit codes: `0` pass, `1` verification mismatch in `verify-bundle`, `2` fail-closed `FRMError` or CLI usage error.
 
 ## 3. `frm_experiment_gate.py`
 
 Eight fail-closed deterministic host gates covering 12 CLI subcommands (JSON on `stdout`; exit `0` pass, `2` gate violation, `1` CLI usage error on `stderr`):
 
-1. Split disjointness: `split-disjointness (--input FILE | --train FILE --eval FILE) [--max-jaccard 0.85]` (normalized SHA-256 disjointness and 5-gram Jaccard bound).
-2. Suite fingerprint and compatibility: `suite-fingerprint --spec FILE` and `suite-compatibility --input FILE [--allow-in-distribution]` (canonical 7-field hash and zero-shot OOD trend isolation).
-3. Role and control parity: `role-parity --input FILE` (arm-role enum, matched-suite control, `train_steps` parity, untagged pooling block).
-4. Truncation and sentinel leakage: `truncation-sentinel --input FILE [--max-truncation-rate 0.10] [--suspicious-base-auroc 0.85] [--low-base-acc 0.50]` (truncation cap, zero judge-fed sentinels, `completed_only` stratum, `frozen_base` surface-leakage halt).
-5. Pre-launch freeze and verification: `freeze-prelaunch --out FILE PATH [PATH ...]` and `verify-freeze --manifest FILE` (`lstat`/`S_ISREG` symlink rejection, transitive local-import hashing, `0o444` manifest, post-run byte parity).
-6. Global multiplicity: `global-multiplicity --input FILE [--alpha 0.05] [--allow-partial-cells] [--min-required-cells N] [--total-planned-tests N] [--bits B] [--sigma 0.5]` (exact rational McNemar, global Holm-Bonferroni, Russo-Zou floor, partial-cell cherry-pick block).
-7. Enrollment ledger: `enroll-ticket --ledger FILE --ticket FILE`, `close-ticket --ledger FILE --ticket-id ID --outcome FILE`, and `audit-ledger --ledger FILE [--allow-open-tickets]` (hash-chained JSONL enforcing kill rule, spend cap, prior-art log, freeze hash, and reconciled outcomes).
-8. Plot AST and jitter bounds: `plot-jitter --script FILE [--jitter FILE] [--axis-span X]` (AST override scan, exact Pearson `|corr(dx, y)| <= 1e-6`, `max|dx| <= 0.015 * axis_span`).
+1. Split disjointness: `split-disjointness (--input FILE | --train FILE --eval FILE) [--max-jaccard 0.85]`.
+2. Suite fingerprint and compatibility: `suite-fingerprint --spec FILE` and `suite-compatibility --input FILE [--allow-in-distribution]`.
+3. Role and control parity: `role-parity --input FILE`.
+4. Truncation and sentinel leakage: `truncation-sentinel --input FILE [--max-truncation-rate 0.10] [--suspicious-base-auroc 0.85] [--low-base-acc 0.50]`.
+5. Pre-launch freeze and verification: `freeze-prelaunch --out FILE PATH [PATH ...]` and `verify-freeze --manifest FILE`.
+6. Global multiplicity: `global-multiplicity --input FILE [--alpha 0.05] [--allow-partial-cells] [--min-required-cells N] [--total-planned-tests N] [--bits B] [--sigma 0.5]`.
+7. Enrollment ledger: `enroll-ticket --ledger FILE --ticket FILE`, `close-ticket --ledger FILE --ticket-id ID --outcome FILE`, and `audit-ledger --ledger FILE [--allow-open-tickets]`.
+8. Plot AST and jitter bounds: `plot-jitter --script FILE [--jitter FILE] [--axis-span X]`.
 
 ## 4. `frm_review_budget.py` (v0.3)
 
-Clean-sheet LangSec attention-budget guard enforcing explicit caller-supplied strict ASCII base-10 positive integer caps (`1..999999999999999999`; omitted, boolean, float, non-finite, zero, negative, or oversized caps fail closed). Every execution emits one JSON object (`schema: "frm_review_budget_report/v1"`) on `stdout` and exits `0` on pass or `2` on any violation or CLI argument error (`--help` exits `0`).
+Clean-sheet LangSec attention-budget guard enforcing explicit caller-supplied strict ASCII base-10 positive integer caps (`1..999999999999999999`). Every execution emits one JSON object (`schema: "frm_review_budget_report/v1"`) on `stdout` and exits `0` on pass or `2` on any violation or CLI argument error (`--help` exits `0`).
 
-`v0.3` hardening over `v0.2`:
-- Substantive epistemic caveats: `_is_substantive_caveat` rejects non-epistemic filler and denial caveats (e.g., arbitrary declarative sentences with `certifies_zero_unknowns: false` appended, or denial clauses like `"no real problems"` / `"zero defects"` / `"free of bias"`) unless explicit epistemic limitation/boundary/uncertainty phrases appear outside stripped placeholders, denial phrases, and the `certifies_zero_unknowns` token.
-- Inline-code hype and exclamation scanning: `_scan_prose_hype` scans inline code spans (including inside link labels and boundary-preserving split tokens joined across backticks) for hype words, hype emojis, and non-operator exclamations while exempting operators (`!=`, `!in`, `!exists`, `!0`, `!`, factorials, regex lookaheads, macros), strict shebangs (`#!/...`), strictly neutral technical identifiers (`sota`, `magic_number`), and exact-substring verified bibliography titles (Cowan 2001, Miller 1956).
-- `O_NOFOLLOW` fd-pinned reads: `_open_reg_nofollow` walks every path component with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` (without lexical `..` collapse, including when `corpus_root=None` or aliased) and opens regular files with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, reading anchors directly from the opened fd and emitting `SYMLINK_REJECTED` (including for dangling in-root symlinks), `SYMLINK_LOOP`, or `SYMLINK_TRAVERSAL_ESCAPE` without TOCTOU races.
+1. `check-markdown TARGET --max-facts N --max-categories N --max-universals N [--allow-single-layer] [--corpus-root DIR] [--reject-packed-items] [--max-semicolons-per-item N] [--verify-anchors] [--json]`
+2. `check-json TARGET --max-facts N --max-categories N --max-universals N [--allow-single-layer] [--corpus-root DIR] [--reject-packed-items] [--max-semicolons-per-item N] [--json]`
+3. `check-repo-tiers REPO_DIR --max-front-words N [--require-caveat] [--json]`
 
-1. `check-markdown TARGET --max-facts N --max-categories N --max-universals N [--allow-single-layer] [--corpus-root DIR] [--reject-packed-items] [--max-semicolons-per-item N] [--verify-anchors] [--json]` (`--verify-anchors` applies only to `check-markdown`).
-2. `check-json TARGET --max-facts N --max-categories N --max-universals N [--allow-single-layer] [--corpus-root DIR] [--reject-packed-items] [--max-semicolons-per-item N] [--json]` (input schema `frm_review_budget/v1`, depth `<= 64`, unknown keys rejected).
-3. `check-repo-tiers REPO_DIR --max-front-words N [--require-caveat] [--json]` (validates `README.md`, `CENTAUR.md`, `AGENT.md` under Strict Clean-Markdown, distinct inodes/digests, tier links, telemetry/hype ceilings, and optional front-door caveat).
+## 5. `frm_primitives.py` (Primitives Ratchet and N-Gram Composer)
 
-Strict Clean-Markdown rejects control/invisible/unassigned Unicode, tabs, bare `\r`, raw HTML/comments/entities, backslash escapes, reference definitions, Setext underlines, indented/embedded/unclosed fences, 4-space indented code blocks, nested containers, malformed/empty links, and symlink/traversal link escapes.
+Zero-sprawl append-only hash-chained ledger of verified surviving primitives across eight fixed domains (`STAT`, `LOG`, `VER`, `TOPO`, `LING`, `SYS`, `ML`, `AUD`) plus typed 2-gram and 3-gram compositions (`primitives/ngrams/composed_ngrams.jsonl`).
 
-## 5. Breaking Changes (`v0.1` to `v0.2`) and `v0.2.1` Scope
+Hard invariants enforced fail-closed (`exit 0` pass, `exit 2` violation):
 
-- `frm_ratchet.py` replaces the `v0.1` CLI (`prereg`, `lint`, `publish`, `bet`, schema `frm_tools_prereg/v3`) with the `v0.2` v4 unit-level schemas, dual trust scopes, exact rational arithmetic, and atomic generation store. Use `legacy-describe` to inspect `v0.1` bundles or run summary-count descriptive checks; both modes emit `"mode": "descriptive_only"` and `"inferential_confirmation_allowed": false` (with `"verdict": "DESCRIPTIVE_ONLY"` in count mode).
-- `frm_experiment_gate.py` and `frm_review_budget.py` are added as standalone zero-dependency modules in this release.
-- Companion tools `frm_salt.py` (blind salting, currently targeting the `v0.1` `frm_ratchet` API) and `surprisal_interlock.py` (surprisal interlock harness, pending standalone CLI and artifact-test decoupling) are deferred to `v0.2.1` to keep `v0.2` self-contained without cross-module ABI breaks.
+- Fixed layout under `primitives/`: `SCHEMA.json`, auto-generated `INDEX.md` (`<= 400` words across `wc -w`, regex word tokens, and non-punctuation counts), eight domain `.jsonl` files, and `ngrams/composed_ngrams.jsonl` (`11` files, hard cap `<= 12`, zero per-primitive `.md` files, zero symlinks).
+- Per-primitive contract: monotonic `PRM-<CODE>-NNN`, `name <= 72` chars, `why_useful <= 3` lines and `<= 280` chars, single-line `agent_hook <= 220` chars and `centaur_hook <= 220` chars, closed-vocabulary `io_types {in, out}`, `survival_status == "SURVIVED_VERIFIED"`, leak-free `evidence_ref`, `first_seen_phase`, `1..3` canonical `topo_anchors`, and SHA-256 `prev_sha256 -> record_sha256` chain.
+- Per-N-gram contract: monotonic `NGRAM-NNN`, `k in {2, 3}`, pairwise-distinct existing primitive IDs with exact seam typing `A.io_types.out == B.io_types.in`, `why_useful <= 3` lines and `<= 280` chars, both hooks, `SURVIVED_VERIFIED`, leak-free `verification_receipt`, and SHA-256 hash chain.
+
+CLI subcommands:
+
+1. `validate [--root DIR]`
+2. `append --domain DOMAIN --record-json FILE_OR_DASH [--root DIR]`
+3. `query [--root DIR] [--domain DOMAIN] [--anchor ANCHOR] [--in-type TAG] [--out-type TAG] [--text SUBSTR] [--include-ngrams] [--format json|text]`
+4. `ngram-candidates [--root DIR] [--k 2|3] [--domain DOMAIN] [--in-type TAG] [--out-type TAG] [--limit N]`
+5. `append-ngram --record-json FILE_OR_DASH [--root DIR]`
+6. `render-index [--root DIR]`
+7. `export-topo-fragment --out FILE [--root DIR] [--created-utc ISO]`
 
 ## 6. Verification Commands
 
 ```bash
 python3 -B -W error frm_review_budget.py check-repo-tiers . --max-front-words 400 --require-caveat
+python3 -B -W error frm_primitives.py validate --root .
 python3 -B -W error -m unittest discover -s . -p 'test_*.py' -v
 sha256sum --strict -c SHA256SUMS.txt
 ```
 
 ## What We Cannot Say
 
-Passing all CLI contracts, unit tests, and SHA-256 manifest checks verifies deterministic tool behavior and file integrity only; it does not certify absence of unmodeled experimental confounds, off-ledger shadow runs, or external key compromise.
+Passing all CLI contracts, unit tests, primitive-ratchet checks, and SHA-256 manifest checks verifies deterministic tool behavior and file integrity only; it does not certify absence of unmodeled experimental confounds, off-ledger shadow runs, or external key compromise.
 
 - `certifies_zero_unknowns: false`

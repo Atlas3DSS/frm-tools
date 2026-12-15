@@ -1,6 +1,24 @@
-# CENTAUR.md — Human-in-the-Loop Protocol for FRM Tools v0.2
+# CENTAUR.md — Human-in-the-Loop Protocol for FRM Tools
 
-This guide defines the operator workflow linking human review decisions with the three deterministic checks in `FRM Tools` v0.2.
+This guide defines the operator workflow linking human review decisions with the four deterministic tools in `FRM Tools`.
+
+## Executive Summary
+
+### Categories
+
+- Pre-launch host discipline via [frm_experiment_gate.py](frm_experiment_gate.py)
+- Statistical evaluation and three-bucket publishing via [frm_ratchet.py](frm_ratchet.py)
+- Attention-budgeted technical review via [frm_review_budget.py](frm_review_budget.py)
+- Append-only primitives ratcheting and N-gram composition via [frm_primitives.py](frm_primitives.py)
+
+### Facts
+
+- Human operators freeze entry scripts, verify split disjointness, and lock enrollment tickets before compute launch
+- Standalone runs emit `local_integrity_only`, while external release claims require witnessed `externally_anchored` proofs
+- Review budgets enforce explicit caller caps and reject packed items, stub caveats, and broken relative links
+- Primitives and N-gram compositions ratchet strictly after independent verification with paired agent and centaur hooks
+
+**Backing Sources:** [README.md](README.md), [AGENT.md](AGENT.md), [INDEX.md](primitives/INDEX.md), [SCHEMA.json](primitives/SCHEMA.json)
 
 ## 1. Pre-Launch Host Discipline (`frm_experiment_gate.py`)
 
@@ -17,8 +35,8 @@ Separate local integrity checks from externally witnessed inferential claims:
 
 1. Standalone local runs produce `trust_scope = "local_integrity_only"`. They verify unit-level paired provenance, exact rational McNemar/Holm arithmetic, Russo-Zou expectation floors, invariant measurements, and local bundle consistency, but cannot prove absence of discarded local attempts.
 2. External release claims require `trust_scope = "externally_anchored"` with a verified witness chain (`ADMIT -> FREEZE -> ACQUIRE -> RELEASE* -> PUBLISH`), signed checkpoint, and predeclared release alphabet.
-3. Publish every evaluated family through atomic generation swaps (`publish-bundle`) across three buckets (`survived/`, `context_failed_1x/`, and `qa_non_confirmatory/` for clustered units, unbounded release channels, and beyond-exact-cap or straddling outcomes) so non-surviving and non-confirmatory arms remain recorded on disk, then verify with `verify-bundle --require release` supplying `--batch`, `--receipts`, `--trust`, and `--checkpoint` when external witnesses apply.
-4. Use `legacy-describe` only for summary-count calculations or inspecting `v0.1` bundles; both modes emit `"mode": "descriptive_only"` and `"inferential_confirmation_allowed": false` (with `"verdict": "DESCRIPTIVE_ONLY"` in count mode).
+3. Publish every evaluated family through atomic generation swaps (`publish-bundle`) across three buckets (`survived/`, `context_failed_1x/`, and `qa_non_confirmatory/`) so non-surviving and non-confirmatory arms remain recorded on disk, then verify with `verify-bundle --require release` supplying `--batch`, `--receipts`, `--trust`, and `--checkpoint` when external witnesses apply.
+4. Use `legacy-describe` only for summary-count calculations or inspecting `v0.1` bundles; both modes emit `"mode": "descriptive_only"` and `"inferential_confirmation_allowed": false`.
 
 ## 3. Attention-Budgeted Review (`frm_review_budget.py`)
 
@@ -37,9 +55,18 @@ Anti-Goodhart rules for human and AI drafters:
 3. Keep each bullet atomic rather than stuffing nested lists, HTML breaks, or tables into summary items.
 4. Preserve repository tier separation: concise front door in [README.md](README.md), operator workflow in `CENTAUR.md`, and CLI/schema contracts in [AGENT.md](AGENT.md).
 
-## 4. Escalation Rules
+## 4. Primitives Ratchet and N-Gram Composition (`frm_primitives.py`)
 
-Stop and escalate to a human reviewer whenever any tool exits non-zero, `trust_scope` downgrades from `externally_anchored` to `local_integrity_only`, `verify-freeze` reports any modified byte, or `audit-ledger` flags an unclosed or inconsistent ticket. Never patch around a gate failure by lowering thresholds post-hoc or dropping non-surviving arms.
+Prevent documentation sprawl while compounding verified engineering mechanisms across sessions:
+
+1. Never append killed, speculative, or unverified hypotheses: `append` and `append-ngram` accept only `survival_status = "SURVIVED_VERIFIED"` backed by an unblinded evidence reference or verification receipt.
+2. Inspect both `agent_hook` and `centaur_hook` before ratcheting a primitive so every surviving method specifies both deterministic execution and human stop conditions.
+3. Use `ngram-candidates --k 2` or `--k 3` to surface untried type-compatible seams (`A.io_types.out == B.io_types.in`), verify the composed pipeline on concrete evidence first, and only then ratchet it via `append-ngram`.
+4. Never create per-primitive Markdown files under `primitives/`: let `render-index` regenerate the compact `<= 400`-word [INDEX.md](primitives/INDEX.md) deterministically.
+
+## 5. Escalation Rules
+
+Stop and escalate to a human reviewer whenever any tool exits non-zero, `trust_scope` downgrades from `externally_anchored` to `local_integrity_only`, `verify-freeze` reports any modified byte, `audit-ledger` flags an unclosed ticket, or `frm_primitives.py validate` flags a broken hash chain, type mismatch, or anti-sprawl violation.
 
 ## What We Cannot Say
 
@@ -47,4 +74,4 @@ Following this centaur protocol does not guarantee that hypotheses are well-pose
 
 - `certifies_zero_unknowns: false`
 
-Back to [README.md](README.md) · Operator contract: [AGENT.md](AGENT.md).
+Back to [README.md](README.md) · Operator contract: [AGENT.md](AGENT.md) · Primitives index: [INDEX.md](primitives/INDEX.md).

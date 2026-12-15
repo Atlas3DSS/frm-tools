@@ -1,0 +1,157 @@
+{
+  "schema": "frm_primitives_schema/v1",
+  "version": "1.0.0",
+  "certifies_zero_unknowns": false,
+  "anti_sprawl": {
+    "max_files_in_primitives_dir": 12,
+    "index_max_words_all_counters": 400,
+    "forbid_per_primitive_markdown": true,
+    "allowed_relative_paths": [
+      "INDEX.md",
+      "SCHEMA.json",
+      "domains/audit_hygiene.jsonl",
+      "domains/linguistics_semantics.jsonl",
+      "domains/logic_reasoning.jsonl",
+      "domains/ml_inference_eval.jsonl",
+      "domains/statistics_testing.jsonl",
+      "domains/systems_indexing.jsonl",
+      "domains/topology_geometry.jsonl",
+      "domains/verification_shrinking.jsonl",
+      "ngrams/composed_ngrams.jsonl"
+    ]
+  },
+  "domains": {
+    "statistics_testing": {
+      "code": "STAT",
+      "file": "domains/statistics_testing.jsonl",
+      "scope": "Exact McNemar, Holm, Russo-Zou, e-processes, HAC/Newey-West, permutation/WOR nulls, proper scoring"
+    },
+    "logic_reasoning": {
+      "code": "LOG",
+      "file": "domains/logic_reasoning.jsonl",
+      "scope": "Verified Ledger CAS/receipts, fail-closed parsers, depth caps, monotonic commit-or-keep, polarity guards, FOIL factoring"
+    },
+    "verification_shrinking": {
+      "code": "VER",
+      "file": "domains/verification_shrinking.jsonl",
+      "scope": "FRM experiment gates, prelaunch freeze, plot-jitter, review budget, AST table verifier, LangSec intake"
+    },
+    "topology_geometry": {
+      "code": "TOPO",
+      "file": "domains/topology_geometry.jsonl",
+      "scope": "Exact rational/F2 Betti b0/b1, triangle Forman-Ricci, bounded Ripser H0/H1, 2-edge-connected Fiedler lambda_2, FP64 Lorentz, VR filtration, sheaf holonomy"
+    },
+    "linguistics_semantics": {
+      "code": "LING",
+      "file": "domains/linguistics_semantics.jsonl",
+      "scope": "Panini/cross-script/diachronic invariants, deictic sheaf roundtrip, FOIL clause x scope factoring, lesion double-dissociation gates, SPDX corpus quarantine"
+    },
+    "systems_indexing": {
+      "code": "SYS",
+      "file": "domains/systems_indexing.jsonl",
+      "scope": "MingKwai/Zhou-Shu/Cangjie factored bitmask index, DELETE-mode SQLite + Parquet local index, O_NOFOLLOW fd-pinned reads, atomic generation publish"
+    },
+    "ml_inference_eval": {
+      "code": "ML",
+      "file": "domains/ml_inference_eval.jsonl",
+      "scope": "Free -h1_seq_logp M_lock router, SC@3 compute-matched baseline, abstain-by-default streaming tripwire bank, prefix-echo lockout detector, suffix-collision detector"
+    },
+    "audit_hygiene": {
+      "code": "AUD",
+      "file": "domains/audit_hygiene.jsonl",
+      "scope": "Author != Auditor separation, 0-bit blind firewall, SHA256SUMS.txt strict verification, certifies_zero_unknowns: false, 0-metadata 300-DPI plots, clean-markdown intake"
+    }
+  },
+  "record_caps": {
+    "name_max_chars": 72,
+    "why_useful_max_lines": 3,
+    "why_useful_max_chars": 280,
+    "agent_hook_max_chars": 220,
+    "centaur_hook_max_chars": 220,
+    "evidence_ref_max_chars": 220,
+    "verification_receipt_max_chars": 220,
+    "topo_anchors_min": 1,
+    "topo_anchors_max": 3,
+    "max_json_depth": 64
+  },
+  "allowed_survival_status": [
+    "SURVIVED_VERIFIED"
+  ],
+  "allowed_first_seen_phases": [
+    "phase0_chemistry_vl",
+    "phase1_exp1_exp2",
+    "phase2_frm_tools",
+    "phase3_exp3_falsifiers",
+    "phase4_digests_topology"
+  ],
+  "io_type_vocabulary": [
+    "raw_artifact_tree",
+    "hygiene_verified_bundle",
+    "structured_text_or_frame",
+    "parsed_typed_record",
+    "ledger_state_receipt",
+    "paired_eval_outcomes",
+    "multiplicity_verdict",
+    "graph_or_point_cloud",
+    "topological_invariant_vector",
+    "model_logits_or_stream",
+    "routed_action_or_abstain",
+    "indexed_candidate_set",
+    "review_markdown_or_json",
+    "sealed_publish_receipt"
+  ],
+  "canonical_cross_domain_anchors": [
+    "ANCHOR:TOPOLOGY:OPEN_NEIGHBORHOOD",
+    "ANCHOR:TOPOLOGY:QUOTIENT_SPACE",
+    "ANCHOR:TOPOLOGY:CONLEY_INDEX",
+    "ANCHOR:TOPOLOGY:BETTI_B0_CLUSTERS",
+    "ANCHOR:TOPOLOGY:BETTI_B1_CYCLES",
+    "ANCHOR:TOPOLOGY:PERSISTENT_HOMOLOGY",
+    "ANCHOR:TOPOLOGY:MORSE_SADDLE",
+    "ANCHOR:TOPOLOGY:SHEAF_HOLONOMY",
+    "ANCHOR:TOPOLOGY:GALOIS_LATTICE",
+    "ANCHOR:TOPOLOGY:VIABILITY_KERNEL",
+    "ANCHOR:FRM:STAGE1_THANK",
+    "ANCHOR:FRM:STAGE2_BREAK",
+    "ANCHOR:FRM:STAGE3_SEPARATE",
+    "ANCHOR:FRM:STAGE4_DISCRIMINATE",
+    "ANCHOR:FRM:STAGE5_FAT_MIDDLE",
+    "ANCHOR:FRM:STAGE6_OPERATIONALIZE",
+    "ANCHOR:VL:MONOTONIC_COMMIT_OR_KEEP",
+    "ANCHOR:VL:ABSTAIN_BY_DEFAULT",
+    "ANCHOR:VL:PERTURBED_MIRROR_TWIN",
+    "ANCHOR:VL:MINIMAL_COUNTEREXAMPLE_SHRINK",
+    "ANCHOR:UN:RHETORIC_ABSTENTION",
+    "ANCHOR:UN:POLARITY_SCOPE_INVARIANCE"
+  ],
+  "primitive_required_keys": [
+    "id",
+    "domain",
+    "name",
+    "why_useful",
+    "agent_hook",
+    "centaur_hook",
+    "io_types",
+    "survival_status",
+    "evidence_ref",
+    "first_seen_phase",
+    "topo_anchors",
+    "prev_sha256",
+    "record_sha256"
+  ],
+  "ngram_required_keys": [
+    "id",
+    "k",
+    "sequence",
+    "name",
+    "why_useful",
+    "agent_hook",
+    "centaur_hook",
+    "io_types",
+    "survival_status",
+    "verification_receipt",
+    "topo_anchors",
+    "prev_sha256",
+    "record_sha256"
+  ]
+}
