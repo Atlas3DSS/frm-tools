@@ -424,6 +424,126 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
             self.assertEqual(c_p, 2, f"Placeholder phrase {phrase!r} accepted")
             self.assertEqual(r_p["violations"][0]["code"], "PLACEHOLDER_VALUE_FORBIDDEN")
 
+    def test_mod_r2_corrupted_referenced_primitive_io_types_fail_closed_all_cmds(self) -> None:
+        # Build a valid 2-primitive + 1-ngram sandbox
+        p1 = _make_sample_primitive(name="Stage Alpha", in_type="raw_artifact_tree", out_type="hygiene_verified_bundle")
+        p2 = _make_sample_primitive(name="Stage Beta", in_type="hygiene_verified_bundle", out_type="sealed_publish_receipt")
+        self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p1))[0], 0)
+        self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p2))[0], 0)
+        ng = {
+            "sequence": ["PRM-AUD-001", "PRM-AUD-002"],
+            "name": "Alpha to Beta Seam",
+            "why_useful": "Chains Alpha into Beta deterministically.",
+            "agent_hook": "python3 -B frm_primitives.py validate --root .",
+            "centaur_hook": "Verify Alpha and Beta outputs before promotion.",
+            "survival_status": "SURVIVED_VERIFIED",
+            "verification_receipt": "frm_tools_v03_release_20261214/SHA256SUMS.txt",
+            "topo_anchors": ["ANCHOR:FRM:STAGE2_BREAK"],
+        }
+        self.assertEqual(_run_cli(["append-ngram", "--root", str(self.root), "--record-json", "-"], stdin_text=json.dumps(ng))[0], 0)
+
+        jpath = self.root / "primitives" / "domains" / "audit_hygiene.jsonl"
+        orig_lines = jpath.read_text(encoding="utf-8").splitlines()
+        orig_r1 = json.loads(orig_lines[0])
+        orig_r2 = json.loads(orig_lines[1])
+
+        corruption_shapes: list[tuple[str, object]] = [
+            ("null", None),
+            ("list", []),
+            ("empty_dict", {}),
+            ("missing_out", {"in": "raw_artifact_tree"}),
+            ("delete_key", "__DELETE__"),
+        ]
+        sample_p3 = json.dumps(_make_sample_primitive(name="Stage Gamma"))
+        sample_ng2 = json.dumps({
+            "sequence": ["PRM-AUD-001", "PRM-AUD-002"],
+            "name": "Gamma Seam",
+            "why_useful": "Attempted append onto corrupted ratchet.",
+            "agent_hook": "python3 -B frm_primitives.py validate --root .",
+            "centaur_hook": "Reject append on corrupted state.",
+            "survival_status": "SURVIVED_VERIFIED",
+            "verification_receipt": "frm_tools_v03_release_20261214/SHA256SUMS.txt",
+            "topo_anchors": ["ANCHOR:FRM:STAGE2_BREAK"],
+        })
+
+        for label, bad_io in corruption_shapes:
+            r1 = dict(orig_r1)
+            if bad_io == "__DELETE__":
+                r1.pop("io_types", None)
+            else:
+                r1["io_types"] = bad_io
+            r1["record_sha256"] = fp.compute_record_sha256(r1)
+            r2 = dict(orig_r2)
+            r2["prev_sha256"] = r1["record_sha256"]
+            r2["record_sha256"] = fp.compute_record_sha256(r2)
+            jpath.write_text(
+                fp.canonical_json_bytes(r1).decode("ascii") + "\n"
+                + fp.canonical_json_bytes(r2).decode("ascii") + "\n",
+                encoding="utf-8",
+            )
+
+            # All 7 CLI subcommands must return fail-closed exit 2 with structured JSON (never uncaught TypeError/KeyError)
+            cv, rv = _run_cli(["validate", "--root", str(self.root)])
+            self.assertEqual(cv, 2, f"validate crashed on {label}: {rv}")
+            self.assertIn("REFERENCED_PRIMITIVE_INVALID_IO_TYPES", {v["code"] for v in rv["violations"]})
+
+            for args, stdin_payload in (
+                (["query", "--root", str(self.root)], None),
+                (["ngram-candidates", "--root", str(self.root), "--k", "2"], None),
+                (["render-index", "--root", str(self.root)], None),
+                (["export-topo-fragment", "--root", str(self.root), "--out", str(Path(self._td.name) / "frag.json")], None),
+                (["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], sample_p3),
+                (["append-ngram", "--root", str(self.root), "--record-json", "-"], sample_ng2),
+            ):
+                cc, rc = _run_cli(args, stdin_text=stdin_payload)
+                self.assertEqual(cc, 2, f"{args[0]} failed non-cleanly on {label}: {rc}")
+                self.assertFalse(rc["passed"])
+                self.assertTrue(rc["violations"])
+
+    def test_min_r2_rollback_jsonl_when_render_index_fails(self) -> None:
+        # Seed 2 primitives so we can test rollback for BOTH append and append-ngram
+        p1 = _make_sample_primitive(name="Atomic Alpha", in_type="raw_artifact_tree", out_type="hygiene_verified_bundle")
+        p2 = _make_sample_primitive(name="Atomic Beta", in_type="hygiene_verified_bundle", out_type="sealed_publish_receipt")
+        self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p1))[0], 0)
+        self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p2))[0], 0)
+
+        pdir = self.root / "primitives"
+        dom_file = pdir / "domains" / "audit_hygiene.jsonl"
+        ng_file = pdir / "ngrams" / "composed_ngrams.jsonl"
+        orig_dom_bytes = dom_file.read_bytes()
+        orig_ng_bytes = ng_file.read_bytes()
+
+        # Freeze primitives/ at 0555 while keeping domains/ and ngrams/ writable 0775:
+        # JSONL write succeeds, render_index fails -> rollback must restore JSONL byte-for-byte!
+        os.chmod(pdir, 0o555)
+        try:
+            p3 = _make_sample_primitive(name="Atomic Rollback Prim")
+            c_app, r_app = _run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p3))
+            self.assertEqual(c_app, 2, r_app)
+            self.assertEqual(r_app["violations"][0]["code"], "FILE_WRITE_ERROR")
+            self.assertEqual(dom_file.read_bytes(), orig_dom_bytes)
+
+            ng = {
+                "sequence": ["PRM-AUD-001", "PRM-AUD-002"],
+                "name": "Atomic Rollback Seam",
+                "why_useful": "Verifies atomic rollback of composed_ngrams.jsonl when INDEX.md write fails.",
+                "agent_hook": "python3 -B frm_primitives.py validate --root .",
+                "centaur_hook": "Confirm zero INDEX_OUT_OF_SYNC drift after failed append.",
+                "survival_status": "SURVIVED_VERIFIED",
+                "verification_receipt": "frm_tools_v03_release_20261214/SHA256SUMS.txt",
+                "topo_anchors": ["ANCHOR:FRM:STAGE2_BREAK"],
+            }
+            c_ng, r_ng = _run_cli(["append-ngram", "--root", str(self.root), "--record-json", "-"], stdin_text=json.dumps(ng))
+            self.assertEqual(c_ng, 2, r_ng)
+            self.assertEqual(r_ng["violations"][0]["code"], "FILE_WRITE_ERROR")
+            self.assertEqual(ng_file.read_bytes(), orig_ng_bytes)
+
+            # Repository remains 100% valid with zero INDEX_OUT_OF_SYNC drift
+            cv, rv = _run_cli(["validate", "--root", str(self.root)])
+            self.assertEqual(cv, 0, rv)
+        finally:
+            os.chmod(pdir, 0o775)
+
     def test_mod1_reject_non_canonical_jsonl_lines(self) -> None:
         p = _make_sample_primitive(name="Canonical \u2014 Test Gate")
         self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p))[0], 0)

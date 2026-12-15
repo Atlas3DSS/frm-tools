@@ -978,6 +978,13 @@ def validate_primitive_record(
     return viols
 
 
+def _extract_valid_io_types(rec: Mapping[str, Any]) -> tuple[str, str] | None:
+    io = rec.get("io_types")
+    if isinstance(io, dict) and isinstance(io.get("in"), str) and isinstance(io.get("out"), str):
+        return io["in"], io["out"]
+    return None
+
+
 def validate_ngram_record(
     rec: Mapping[str, Any],
     *,
@@ -1024,20 +1031,31 @@ def validate_ngram_record(
             viols.append({"code": "NGRAM_REPEATED_PRIMITIVE", "location": location, "message": "sequence cannot repeat a primitive ID."})
         missing_pids = [pid for pid in seq if pid not in primitives_by_id]
         if not missing_pids and len(seq) >= 2:
-            for idx in range(len(seq) - 1):
-                left = primitives_by_id[seq[idx]]
-                right = primitives_by_id[seq[idx + 1]]
-                l_out = left["io_types"]["out"]
-                r_in = right["io_types"]["in"]
-                if l_out != r_in:
-                    viols.append({
-                        "code": "NGRAM_TYPE_SEAM_MISMATCH",
-                        "location": location,
-                        "message": f"Incompatible seam {seq[idx]}.out ({l_out}) != {seq[idx + 1]}.in ({r_in}).",
-                    })
-            exp_io = {"in": primitives_by_id[seq[0]]["io_types"]["in"], "out": primitives_by_id[seq[-1]]["io_types"]["out"]}
-            if rec.get("io_types") != exp_io:
-                viols.append({"code": "NGRAM_IO_TYPES_MISMATCH", "location": location, "message": f"Expected io_types={exp_io}, got {rec.get('io_types')!r}."})
+            bad_io_pids = [pid for pid in seq if _extract_valid_io_types(primitives_by_id[pid]) is None]
+            if bad_io_pids:
+                viols.append({
+                    "code": "REFERENCED_PRIMITIVE_INVALID_IO_TYPES",
+                    "location": location,
+                    "message": f"Referenced primitives have missing or malformed io_types: {bad_io_pids}",
+                })
+            else:
+                for idx in range(len(seq) - 1):
+                    l_io = _extract_valid_io_types(primitives_by_id[seq[idx]])
+                    r_io = _extract_valid_io_types(primitives_by_id[seq[idx + 1]])
+                    assert l_io is not None and r_io is not None
+                    l_out, r_in = l_io[1], r_io[0]
+                    if l_out != r_in:
+                        viols.append({
+                            "code": "NGRAM_TYPE_SEAM_MISMATCH",
+                            "location": location,
+                            "message": f"Incompatible seam {seq[idx]}.out ({l_out}) != {seq[idx + 1]}.in ({r_in}).",
+                        })
+                first_io = _extract_valid_io_types(primitives_by_id[seq[0]])
+                last_io = _extract_valid_io_types(primitives_by_id[seq[-1]])
+                assert first_io is not None and last_io is not None
+                exp_io = {"in": first_io[0], "out": last_io[1]}
+                if rec.get("io_types") != exp_io:
+                    viols.append({"code": "NGRAM_IO_TYPES_MISMATCH", "location": location, "message": f"Expected io_types={exp_io}, got {rec.get('io_types')!r}."})
 
     viols.extend(_validate_single_line_str(rec.get("name"), field="name", max_chars=min(int(caps["name_max_chars"]), HARD_CAPS["name_max_chars"]), location=location, reject_placeholder=True))
     viols.extend(_validate_why_useful(rec.get("why_useful"), max_lines=min(int(caps["why_useful_max_lines"]), HARD_CAPS["why_useful_max_lines"]), max_chars=min(int(caps["why_useful_max_chars"]), HARD_CAPS["why_useful_max_chars"]), location=location))
@@ -1164,7 +1182,10 @@ def enumerate_ngram_candidates(
 
     by_in: dict[str, list[Mapping[str, Any]]] = {}
     for p in all_prims:
-        by_in.setdefault(p["io_types"]["in"], []).append(p)
+        io = _extract_valid_io_types(p)
+        if io is None:
+            raise PrimitivesError("REFERENCED_PRIMITIVE_INVALID_IO_TYPES", f"Primitive {p.get('id')!r} has missing or malformed io_types.")
+        by_in.setdefault(io[0], []).append(p)
 
     existing: set[tuple[str, ...]] = {
         tuple(ng["sequence"]) for ng in ngrams if isinstance(ng.get("sequence"), list)
@@ -1434,10 +1455,18 @@ def append_primitive(root: Path, *, domain: str, record: Mapping[str, Any]) -> d
 
     rel = f"domains/{domain}.jsonl"
     target = _primitives_dir(root) / rel
+    orig_body = "".join(canonical_json_bytes(r).decode("ascii") + "\n" for r in existing)
     updated_rows = list(existing) + [cand]
     body = "".join(canonical_json_bytes(r).decode("ascii") + "\n" for r in updated_rows)
     _atomic_write_text(target, body)
-    idx_res = render_index(root)
+    try:
+        idx_res = render_index(root)
+    except BaseException:
+        try:
+            _atomic_write_text(target, orig_body)
+        except BaseException:
+            pass
+        raise
     return {
         "schema": REPORT_SCHEMA,
         "command": "append",
@@ -1471,10 +1500,11 @@ def append_ngram(root: Path, *, record: Mapping[str, Any]) -> dict[str, Any]:
             raise PrimitivesError("UNKNOWN_PRIMITIVE_IN_NGRAM", f"Unknown primitive IDs: {missing_pids}", "append_ngram")
         cand.setdefault("k", len(seq))
         if seq and "io_types" not in cand:
-            cand["io_types"] = {
-                "in": prims_by_id[seq[0]]["io_types"]["in"],
-                "out": prims_by_id[seq[-1]]["io_types"]["out"],
-            }
+            first_io = _extract_valid_io_types(prims_by_id[seq[0]])
+            last_io = _extract_valid_io_types(prims_by_id[seq[-1]])
+            if first_io is None or last_io is None:
+                raise PrimitivesError("REFERENCED_PRIMITIVE_INVALID_IO_TYPES", "Referenced primitive has missing or malformed io_types.", "append_ngram")
+            cand["io_types"] = {"in": first_io[0], "out": last_io[1]}
     cand.setdefault("prev_sha256", prev_sha)
     if "record_sha256" not in cand:
         cand["record_sha256"] = compute_record_sha256(cand)
@@ -1499,10 +1529,18 @@ def append_ngram(root: Path, *, record: Mapping[str, Any]) -> dict[str, Any]:
             raise PrimitivesError("DUPLICATE_NGRAM_NAME", f"Duplicate N-gram name {cand['name']!r} (already in {old['id']}).")
 
     target = _primitives_dir(root) / "ngrams/composed_ngrams.jsonl"
+    orig_body = "".join(canonical_json_bytes(r).decode("ascii") + "\n" for r in ngrams)
     updated_rows = list(ngrams) + [cand]
     body = "".join(canonical_json_bytes(r).decode("ascii") + "\n" for r in updated_rows)
     _atomic_write_text(target, body)
-    idx_res = render_index(root)
+    try:
+        idx_res = render_index(root)
+    except BaseException:
+        try:
+            _atomic_write_text(target, orig_body)
+        except BaseException:
+            pass
+        raise
     return {
         "schema": REPORT_SCHEMA,
         "command": "append-ngram",
