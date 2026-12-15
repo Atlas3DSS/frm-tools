@@ -6,15 +6,12 @@ Domain-agnostic, zero-dependency Python tools for deterministic, fail-closed exp
 
 ### Categories
 
-- Statistical evaluation and atomic generation publishing via [frm_ratchet.py](frm_ratchet.py)
-- Eight pre-launch and publication host gates via [frm_experiment_gate.py](frm_experiment_gate.py)
-- Clean-Markdown attention-budget and repo-tier enforcement via [frm_review_budget.py](frm_review_budget.py)
-- Append-only verified primitives ratchet and N-gram composer via [frm_primitives.py](frm_primitives.py)
+- Deterministic statistical evaluation and pre-launch host gating via [frm_ratchet.py](frm_ratchet.py) and [frm_experiment_gate.py](frm_experiment_gate.py)
+- Attention-budgeted Clean-Markdown review and typed primitives ratcheting via [frm_review_budget.py](frm_review_budget.py) and [frm_primitives.py](frm_primitives.py)
 
 ### Facts
 
-- All four tools run on Python `3.10+` standard library with zero external packages and zero network I/O
-- Strict RFC 8259 parsing rejects `NaN`, `Infinity`, duplicate object keys, depth `> 64`, and symlink escapes
+- All four tools run on Python `3.10+` standard library with zero external packages, strict RFC 8259 JSON, and symlink/hardlink rejection
 - The primitives ratchet tracks `52` verified surviving primitives and `16` verified N-grams inside [INDEX.md](primitives/INDEX.md)
 - Release integrity verifies deterministically with `sha256sum --strict -c` against [SHA256SUMS.txt](SHA256SUMS.txt)
 

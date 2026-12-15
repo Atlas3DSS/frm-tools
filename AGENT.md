@@ -13,17 +13,14 @@ Authoritative files in this repository:
 
 ### Categories
 
-- Deterministic runtime and RFC 8259 strict JSON contracts shared across all four tools
 - Statistical evaluation and pre-launch host gating via [frm_ratchet.py](frm_ratchet.py) and [frm_experiment_gate.py](frm_experiment_gate.py)
-- LangSec review-budget and repo-tier enforcement via [frm_review_budget.py](frm_review_budget.py)
-- Anti-sprawl hash-chained primitives ratchet and typed N-gram composer via [frm_primitives.py](frm_primitives.py)
+- Clean-Markdown review budgets and hash-chained primitives ratcheting via [frm_review_budget.py](frm_review_budget.py) and [frm_primitives.py](frm_primitives.py)
 
 ### Facts
 
-- Every module runs on Python `3.10+` standard library under `python3 -B -W error` with zero external packages
-- All JSON parsers reject `NaN`, `Infinity`, duplicate keys, lone UTF-16 surrogates, and nesting depth `> 64`
-- `primitives/` is hard-capped at `11` allowed regular files (`<= 12` ceiling) with zero per-primitive Markdown files
-- All tools exit `0` strictly on pass and `2` fail-closed on contract, integrity, or CLI violations
+- Every module runs on Python `3.10+` stdlib under `python3 -B -W error` with strict RFC 8259 JSON and zero external packages
+- `primitives/` is hard-capped at `11` canonical files (`<= 12` ceiling) with zero symlinks, zero hardlinks, and zero per-primitive Markdown files
+- All tools exit `0` strictly on pass and `2` fail-closed on contract, integrity, Unicode, leak, or CLI violations
 
 **Backing Sources:** [README.md](README.md), [CENTAUR.md](CENTAUR.md), [SCHEMA.json](primitives/SCHEMA.json), [INDEX.md](primitives/INDEX.md)
 
@@ -80,9 +77,9 @@ Zero-sprawl append-only hash-chained ledger of verified surviving primitives acr
 
 Hard invariants enforced fail-closed (`exit 0` pass, `exit 2` violation):
 
-- Fixed layout under `primitives/`: `SCHEMA.json`, auto-generated `INDEX.md` (`<= 400` words across `wc -w`, regex word tokens, and non-punctuation counts), eight domain `.jsonl` files, and `ngrams/composed_ngrams.jsonl` (`11` files, hard cap `<= 12`, zero per-primitive `.md` files, zero symlinks).
-- Per-primitive contract: monotonic `PRM-<CODE>-NNN`, `name <= 72` chars, `why_useful <= 3` lines and `<= 280` chars, single-line `agent_hook <= 220` chars and `centaur_hook <= 220` chars, closed-vocabulary `io_types {in, out}`, `survival_status == "SURVIVED_VERIFIED"`, leak-free `evidence_ref`, `first_seen_phase`, `1..3` canonical `topo_anchors`, and SHA-256 `prev_sha256 -> record_sha256` chain.
-- Per-N-gram contract: monotonic `NGRAM-NNN`, `k in {2, 3}`, pairwise-distinct existing primitive IDs with exact seam typing `A.io_types.out == B.io_types.in`, `why_useful <= 3` lines and `<= 280` chars, both hooks, `SURVIVED_VERIFIED`, leak-free `verification_receipt`, and SHA-256 hash chain.
+- Fixed layout under `primitives/`: `SCHEMA.json` (hardcoded non-weakening ceilings), auto-generated `INDEX.md` (`<= 400` words across `wc -w`, regex word tokens, and non-punctuation counts), eight canonical ASCII sorted-key domain `.jsonl` files, and `ngrams/composed_ngrams.jsonl` (`11` files, hard cap `<= 12`, zero per-primitive `.md` files, zero symlinks, zero hardlinks `st_nlink == 1`).
+- Per-primitive contract: monotonic `PRM-<CODE>-NNN`, `name <= 72` chars, `why_useful <= 3` LF-only lines and `<= 280` chars, single-line non-placeholder `agent_hook <= 220` chars and `centaur_hook <= 220` chars, zero C0/C1/BiDi/invisible (`Cf`) Unicode or whitespace padding, closed-vocabulary `io_types {in, out}`, `survival_status == "SURVIVED_VERIFIED"`, leak-free `evidence_ref`, `first_seen_phase`, `1..3` canonical `topo_anchors`, and SHA-256 `prev_sha256 -> record_sha256` chain.
+- Per-N-gram contract: monotonic `NGRAM-NNN`, `k in {2, 3}`, pairwise-distinct existing primitive IDs with exact seam typing `A.io_types.out == B.io_types.in`, `why_useful <= 3` LF-only lines and `<= 280` chars, both non-placeholder hooks, `SURVIVED_VERIFIED`, leak-free `verification_receipt`, and SHA-256 hash chain.
 
 CLI subcommands:
 

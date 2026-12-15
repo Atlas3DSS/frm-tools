@@ -6,17 +6,14 @@ This guide defines the operator workflow linking human review decisions with the
 
 ### Categories
 
-- Pre-launch host discipline via [frm_experiment_gate.py](frm_experiment_gate.py)
-- Statistical evaluation and three-bucket publishing via [frm_ratchet.py](frm_ratchet.py)
-- Attention-budgeted technical review via [frm_review_budget.py](frm_review_budget.py)
-- Append-only primitives ratcheting and N-gram composition via [frm_primitives.py](frm_primitives.py)
+- Pre-launch host discipline and three-bucket statistical evaluation via [frm_experiment_gate.py](frm_experiment_gate.py) and [frm_ratchet.py](frm_ratchet.py)
+- Attention-budgeted technical review and typed primitives ratcheting via [frm_review_budget.py](frm_review_budget.py) and [frm_primitives.py](frm_primitives.py)
 
 ### Facts
 
 - Human operators freeze entry scripts, verify split disjointness, and lock enrollment tickets before compute launch
 - Standalone runs emit `local_integrity_only`, while external release claims require witnessed `externally_anchored` proofs
-- Review budgets enforce explicit caller caps and reject packed items, stub caveats, and broken relative links
-- Primitives and N-gram compositions ratchet strictly after independent verification with paired agent and centaur hooks
+- Review budgets enforce caller caps and verified primitives ratchet only with paired agent and centaur hooks
 
 **Backing Sources:** [README.md](README.md), [AGENT.md](AGENT.md), [INDEX.md](primitives/INDEX.md), [SCHEMA.json](primitives/SCHEMA.json)
 

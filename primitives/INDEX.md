@@ -4,16 +4,14 @@
 
 ### Categories
 
-- Eight append-only hash-chained domain ledgers with typed `in -> out` contracts
-- Paired deterministic agent and centaur hooks for each surviving primitive
+- Eight append-only hash-chained domain ledgers with typed contracts and paired agent/centaur hooks
 - Typed N-gram composition ratchet in [composed_ngrams.jsonl](ngrams/composed_ngrams.jsonl)
 
 ### Facts
 
-- Verified surviving primitives total `52` across `8` fixed domains
-- Verified N-gram compositions total `16` (`9` 2-grams and `7` 3-grams)
-- Untried type-compatible candidates total `162` 2-grams and `428` 3-grams
-- Anti-sprawl validation caps `primitives/` at `11` regular files governed by [SCHEMA.json](SCHEMA.json)
+- Verified surviving primitives total `52` across `8` domains governed by [SCHEMA.json](SCHEMA.json)
+- Verified N-grams total `16` (`9` 2-grams and `7` 3-grams)
+- Untried type-compatible candidates total `162` 2-grams and `428` 3-grams within `11` allowed files
 
 **Backing Sources:** [SCHEMA.json](SCHEMA.json), [composed_ngrams.jsonl](ngrams/composed_ngrams.jsonl), [frm_primitives.py](../frm_primitives.py), [README.md](../README.md)
 

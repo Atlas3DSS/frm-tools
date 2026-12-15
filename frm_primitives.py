@@ -13,6 +13,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -22,6 +23,7 @@ import re
 import stat
 import tempfile
 from typing import Any, Mapping, Sequence
+import unicodedata
 
 SCHEMA_VERSION = "frm_primitives_schema/v1"
 REPORT_SCHEMA = "frm_primitives_report/v1"
@@ -35,8 +37,32 @@ MAX_JSON_DEPTH = 64
 MAX_PRIMITIVES_FILES = 12
 INDEX_MAX_WORDS = 400
 HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
-PRIMITIVE_ID_RE = re.compile(r"^PRM-([A-Z]{2,5})-([0-9]{3})\Z")
-NGRAM_ID_RE = re.compile(r"^NGRAM-([0-9]{3})\Z")
+ISO_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+
+# Non-LF line breaks and invisible/control Unicode categories rejected fail-closed.
+_FORBIDDEN_LINEBREAKS = frozenset("\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+_FORBIDDEN_UNI_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))
+
+# Placeholders forbidden in hooks and evidence/verification receipts.
+_PLACEHOLDER_TOKENS = frozenset({
+    "tbd",
+    "todo",
+    "na",
+    "n/a",
+    "none",
+    "null",
+    "nil",
+    "fixme",
+    "xxx",
+    "placeholder",
+    "pending",
+    "unknown",
+    "wip",
+    "stub",
+    "empty",
+    "pass",
+})
+_PLACEHOLDER_PREFIX_RE = re.compile(r"^(?:tbd|todo|fixme|placeholder)(?:\b|:)", re.IGNORECASE)
 
 # Constructed dynamically so leak patterns never embed literal restricted paths.
 _LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -59,6 +85,69 @@ DOMAIN_ORDER: tuple[str, ...] = (
     "ml_inference_eval",
     "audit_hygiene",
 )
+
+HARD_DOMAIN_CODES: dict[str, str] = {
+    "statistics_testing": "STAT",
+    "logic_reasoning": "LOG",
+    "verification_shrinking": "VER",
+    "topology_geometry": "TOPO",
+    "linguistics_semantics": "LING",
+    "systems_indexing": "SYS",
+    "ml_inference_eval": "ML",
+    "audit_hygiene": "AUD",
+}
+
+CANONICAL_ALLOWED_PATHS: frozenset[str] = frozenset({
+    "INDEX.md",
+    "SCHEMA.json",
+    "ngrams/composed_ngrams.jsonl",
+    *(f"domains/{dom}.jsonl" for dom in DOMAIN_ORDER),
+})
+
+HARD_CAPS: dict[str, int] = {
+    "name_max_chars": 72,
+    "why_useful_max_lines": 3,
+    "why_useful_max_chars": 280,
+    "agent_hook_max_chars": 220,
+    "centaur_hook_max_chars": 220,
+    "evidence_ref_max_chars": 220,
+    "verification_receipt_max_chars": 220,
+    "topo_anchors_min": 1,
+    "topo_anchors_max": 3,
+    "max_json_depth": MAX_JSON_DEPTH,
+}
+
+HARD_PRIMITIVE_KEYS: frozenset[str] = frozenset({
+    "id",
+    "domain",
+    "name",
+    "why_useful",
+    "agent_hook",
+    "centaur_hook",
+    "io_types",
+    "survival_status",
+    "evidence_ref",
+    "first_seen_phase",
+    "topo_anchors",
+    "prev_sha256",
+    "record_sha256",
+})
+
+HARD_NGRAM_KEYS: frozenset[str] = frozenset({
+    "id",
+    "k",
+    "sequence",
+    "name",
+    "why_useful",
+    "agent_hook",
+    "centaur_hook",
+    "io_types",
+    "survival_status",
+    "verification_receipt",
+    "topo_anchors",
+    "prev_sha256",
+    "record_sha256",
+})
 
 # Domain defaults for topological map fragment export (all values from schema_v1.json).
 _DOMAIN_TOPO_META: dict[str, dict[str, str]] = {
@@ -150,7 +239,11 @@ class PrimitivesError(ValueError):
         return {"code": self.code, "location": self.location, "message": self.message}
 
 
-# --- Strict RFC 8259 JSON, Symlink-Safe I/O, Hashing, and Leak Scanning ---
+# --- Strict RFC 8259 JSON, Symlink/Hardlink-Safe I/O, Unicode & Leak Scanning ---
+
+
+def _is_strict_int(val: Any) -> bool:
+    return type(val) is int
 
 
 def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
@@ -233,28 +326,143 @@ def compute_record_sha256(record: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
-def _open_nofollow_read(root: Path, rel_path: str) -> str:
-    """Open regular file under root walking every component with O_NOFOLLOW."""
-    parts = Path(rel_path).parts
-    if not parts or any(p in ("", ".", "..") for p in parts):
-        raise PrimitivesError("INVALID_RELPATH", f"Unsafe relative path {rel_path!r}.", rel_path)
+def _check_clean_unicode(val: str, *, allow_lf: bool, location: str) -> list[dict[str, str]]:
+    """Reject C0/C1 controls, non-LF linebreaks, BiDi/Cf invisibles, surrogates, unassigned."""
+    for ch in val:
+        if ch == "\n" and allow_lf:
+            continue
+        code = ord(ch)
+        cat = unicodedata.category(ch)
+        if ch in _FORBIDDEN_LINEBREAKS or (ch == "\n" and not allow_lf):
+            return [{
+                "code": "FORBIDDEN_CONTROL_OR_LINEBREAK",
+                "location": location,
+                "message": f"Forbidden line-break or control character U+{code:04X}.",
+            }]
+        if cat == "Cf":
+            return [{
+                "code": "FORBIDDEN_INVISIBLE_UNICODE",
+                "location": location,
+                "message": f"Forbidden invisible/format/BiDi Unicode character U+{code:04X}.",
+            }]
+        if code < 0x20 or 0x7F <= code <= 0x9F or cat in _FORBIDDEN_UNI_CATEGORIES:
+            return [{
+                "code": "FORBIDDEN_CONTROL_OR_LINEBREAK",
+                "location": location,
+                "message": f"Forbidden control/unassigned Unicode character U+{code:04X} ({cat}).",
+            }]
+    return []
+
+
+def _check_clean_unicode_obj(obj: Any, *, allow_lf_keys: frozenset[str], location: str) -> list[dict[str, str]]:
+    viols: list[dict[str, str]] = []
+    stack: list[tuple[str, Any, bool]] = [(location, obj, False)]
+    while stack:
+        loc, cur, allow_lf = stack.pop()
+        if isinstance(cur, str):
+            viols.extend(_check_clean_unicode(cur, allow_lf=allow_lf, location=loc))
+        elif isinstance(cur, list):
+            for idx, item in enumerate(cur):
+                stack.append((f"{loc}[{idx}]", item, False))
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append((f"{loc}.{k}", k, False))
+                stack.append((f"{loc}.{k}", v, k in allow_lf_keys))
+    return viols
+
+
+def _strip_invisible_for_leak_scan(text: str) -> str:
+    """Defense-in-depth strip of format/control chars before leak regex matching."""
+    out: list[str] = []
+    for ch in text:
+        if ch == "\n":
+            out.append(ch)
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cf", "Zl", "Zp", "Cc"):
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def scan_leaks_text(text: str, *, location: str) -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
+    seen_codes: set[str] = set()
+    normalized = _strip_invisible_for_leak_scan(text)
+    for code, pat in _LEAK_RULES:
+        if pat.search(text) or pat.search(normalized):
+            if code not in seen_codes:
+                seen_codes.add(code)
+                found.append({"code": f"LEAK_{code}", "location": location, "message": f"Forbidden pattern ({code}) detected."})
+    return found
+
+
+def scan_leaks_obj(obj: Any, *, location: str) -> list[dict[str, str]]:
+    viols: list[dict[str, str]] = []
+    stack: list[tuple[str, Any]] = [(location, obj)]
+    while stack:
+        loc, cur = stack.pop()
+        if isinstance(cur, str):
+            viols.extend(scan_leaks_text(cur, location=loc))
+        elif isinstance(cur, list):
+            for idx, item in enumerate(cur):
+                stack.append((f"{loc}[{idx}]", item))
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append((f"{loc}.{k}", k))
+                stack.append((f"{loc}.{k}", v))
+    return viols
+
+
+def _walk_open_dir_nofollow(path: Path, *, location: str, allow_missing_tail: bool = False) -> tuple[int | None, list[str]]:
+    """Walk every path component with O_DIRECTORY|O_NOFOLLOW from '/' or cwd.
+
+    Returns (dir_fd, remaining_missing_parts). Rejects '..' segments and any symlink component.
+    """
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    cur_fd = os.open(str(root), dir_flags)
+    raw_parts = path.parts
+    if any(p == ".." for p in raw_parts):
+        raise PrimitivesError("PATH_TRAVERSAL_FORBIDDEN", f"Parent traversal '..' forbidden in {location}.", location)
+    if path.is_absolute():
+        start = "/"
+        comps = [p for p in raw_parts[1:] if p not in ("", ".")]
+    else:
+        start = "."
+        comps = [p for p in raw_parts if p not in ("", ".")]
+
     try:
-        for comp in parts[:-1]:
-            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = nxt_fd
-        file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        cur_fd = os.open(start, dir_flags)
     except OSError as exc:
-        raise PrimitivesError("FILE_OPEN_ERROR", f"Failed symlink-safe open for {rel_path}: {exc}", rel_path) from exc
-    finally:
+        raise PrimitivesError("FILE_OPEN_ERROR", f"Failed to open base directory for {location}: {exc}", location) from exc
+
+    for idx, comp in enumerate(comps):
+        try:
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        except FileNotFoundError as exc:
+            if allow_missing_tail:
+                return cur_fd, comps[idx:]
+            os.close(cur_fd)
+            raise PrimitivesError("FILE_OPEN_ERROR", f"Missing directory component in {location}: {exc}", location) from exc
+        except OSError as exc:
+            os.close(cur_fd)
+            raise PrimitivesError("SYMLINK_OR_DIR_ERROR", f"Symlink or non-directory component rejected in {location}: {exc}", location) from exc
         os.close(cur_fd)
+        cur_fd = nxt_fd
+    return cur_fd, []
+
+
+def _read_regular_file_from_dirfd(dir_fd: int, leaf_name: str, *, location: str) -> str:
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        file_fd = os.open(leaf_name, file_flags, dir_fd=dir_fd)
+    except OSError as exc:
+        raise PrimitivesError("FILE_OPEN_ERROR", f"Failed symlink-safe open for {location}: {exc}", location) from exc
     try:
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
-            raise PrimitivesError("NON_REGULAR_FILE", f"Path is not a regular file: {rel_path}", rel_path)
+            raise PrimitivesError("NON_REGULAR_FILE", f"Path is not a regular file: {location}", location)
+        if st.st_nlink != 1:
+            raise PrimitivesError("HARDLINK_FORBIDDEN", f"Hardlinked file (st_nlink={st.st_nlink}) forbidden: {location}", location)
         chunks: list[bytes] = []
         while True:
             buf = os.read(file_fd, 65536)
@@ -267,11 +475,81 @@ def _open_nofollow_read(root: Path, rel_path: str) -> str:
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise PrimitivesError("INVALID_UTF8", f"Invalid UTF-8 in {rel_path}: {exc}", rel_path) from exc
+        raise PrimitivesError("INVALID_UTF8", f"Invalid UTF-8 in {location}: {exc}", location) from exc
+
+
+def _open_nofollow_read(root: Path, rel_path: str) -> str:
+    """Open regular file under root walking every component with O_NOFOLLOW + st_nlink==1."""
+    parts = Path(rel_path).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise PrimitivesError("INVALID_RELPATH", f"Unsafe relative path {rel_path!r}.", rel_path)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cur_fd = os.open(str(root), dir_flags)
+    except OSError as exc:
+        raise PrimitivesError("FILE_OPEN_ERROR", f"Failed symlink-safe open for root: {exc}", rel_path) from exc
+    try:
+        for comp in parts[:-1]:
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return _read_regular_file_from_dirfd(cur_fd, parts[-1], location=rel_path)
+    except PrimitivesError:
+        raise
+    except OSError as exc:
+        raise PrimitivesError("FILE_OPEN_ERROR", f"Failed symlink-safe open for {rel_path}: {exc}", rel_path) from exc
+    finally:
+        os.close(cur_fd)
+
+
+def _open_input_path_nofollow_read(path: Path, *, location: str) -> str:
+    """Open external --record-json path rejecting symlinks on ANY ancestor component + hardlinks."""
+    if not path.name or path.name in (".", ".."):
+        raise PrimitivesError("INVALID_RECORD_INPUT", f"Invalid record path: {location}", location)
+    parent = path.parent
+    dir_fd, _ = _walk_open_dir_nofollow(parent, location=location, allow_missing_tail=False)
+    assert dir_fd is not None
+    try:
+        return _read_regular_file_from_dirfd(dir_fd, path.name, location=location)
+    finally:
+        os.close(dir_fd)
+
+
+def _prepare_safe_output_path(path: Path, *, location: str) -> None:
+    """Reject symlinked ancestor directories or symlink/hardlink target before writing."""
+    if not path.name or path.name in (".", ".."):
+        raise PrimitivesError("INVALID_OUT_PATH", f"Invalid output path: {location}", location)
+    parent = path.parent
+    dir_fd, missing = _walk_open_dir_nofollow(parent, location=location, allow_missing_tail=True)
+    assert dir_fd is not None
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cur_fd = dir_fd
+        for comp in missing:
+            os.mkdir(comp, 0o775, dir_fd=cur_fd)
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        try:
+            st = os.lstat(path.name, dir_fd=cur_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                raise PrimitivesError("SYMLINK_FORBIDDEN", f"Output target is a symlink: {location}", location)
+            if not stat.S_ISREG(st.st_mode):
+                raise PrimitivesError("NON_REGULAR_FILE", f"Output target is not a regular file: {location}", location)
+            if st.st_nlink != 1:
+                raise PrimitivesError("HARDLINK_FORBIDDEN", f"Output target is hardlinked (st_nlink={st.st_nlink}): {location}", location)
+    finally:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _prepare_safe_output_path(path, location=path.name)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         os.chmod(fd, 0o664)
@@ -291,38 +569,13 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.close(fd)
     os.replace(tmp_name, path)
     try:
-        dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
         try:
             os.fsync(dfd)
         finally:
             os.close(dfd)
     except OSError:
         pass
-
-
-def scan_leaks_text(text: str, *, location: str) -> list[dict[str, str]]:
-    found: list[dict[str, str]] = []
-    for code, pat in _LEAK_RULES:
-        if pat.search(text):
-            found.append({"code": f"LEAK_{code}", "location": location, "message": f"Forbidden pattern ({code}) detected."})
-    return found
-
-
-def scan_leaks_obj(obj: Any, *, location: str) -> list[dict[str, str]]:
-    viols: list[dict[str, str]] = []
-    stack: list[tuple[str, Any]] = [(location, obj)]
-    while stack:
-        loc, cur = stack.pop()
-        if isinstance(cur, str):
-            viols.extend(scan_leaks_text(cur, location=loc))
-        elif isinstance(cur, list):
-            for idx, item in enumerate(cur):
-                stack.append((f"{loc}[{idx}]", item))
-        elif isinstance(cur, dict):
-            for k, v in cur.items():
-                stack.append((f"{loc}.{k}", k))
-                stack.append((f"{loc}.{k}", v))
-    return viols
 
 
 def count_words_all_three(text: str) -> dict[str, int]:
@@ -347,8 +600,13 @@ def _primitives_dir(root: Path) -> Path:
 
 def load_schema(root: Path) -> dict[str, Any]:
     pdir = _primitives_dir(root)
-    if not pdir.exists() or not pdir.is_dir() or pdir.is_symlink():
-        raise PrimitivesError("MISSING_PRIMITIVES_DIR", "Missing or invalid primitives/ directory.", "primitives")
+    try:
+        st_pdir = os.lstat(pdir)
+    except OSError as exc:
+        raise PrimitivesError("MISSING_PRIMITIVES_DIR", f"Missing primitives/ directory: {exc}", "primitives") from exc
+    if stat.S_ISLNK(st_pdir.st_mode) or not stat.S_ISDIR(st_pdir.st_mode):
+        raise PrimitivesError("MISSING_PRIMITIVES_DIR", "Missing or symlinked primitives/ directory.", "primitives")
+
     text = _open_nofollow_read(pdir, "SCHEMA.json")
     leaks = scan_leaks_text(text, location="primitives/SCHEMA.json")
     if leaks:
@@ -356,21 +614,69 @@ def load_schema(root: Path) -> dict[str, Any]:
     data = loads_strict_json(text, location="primitives/SCHEMA.json")
     if not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION:
         raise PrimitivesError("INVALID_SCHEMA", f"SCHEMA.json must have schema={SCHEMA_VERSION!r}.", "primitives/SCHEMA.json")
+    uni_viols = _check_clean_unicode_obj(data, allow_lf_keys=frozenset(), location="primitives/SCHEMA.json")
+    if uni_viols:
+        raise PrimitivesError(uni_viols[0]["code"], uni_viols[0]["message"], uni_viols[0]["location"])
     if data.get("certifies_zero_unknowns") is not False:
         raise PrimitivesError("SCHEMA_EPISTEMIC_ERROR", "SCHEMA.json must declare certifies_zero_unknowns=false.", "primitives/SCHEMA.json")
+
+    # Hardcoded non-weakening ceilings: editing SCHEMA.json cannot relax anti-sprawl or caps.
+    anti = data.get("anti_sprawl")
+    if not isinstance(anti, dict):
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "SCHEMA.json missing anti_sprawl section.", "primitives/SCHEMA.json")
+    max_f = anti.get("max_files_in_primitives_dir")
+    if not _is_strict_int(max_f) or not (len(CANONICAL_ALLOWED_PATHS) <= max_f <= MAX_PRIMITIVES_FILES):
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", f"max_files_in_primitives_dir must be {len(CANONICAL_ALLOWED_PATHS)}..{MAX_PRIMITIVES_FILES}.", "primitives/SCHEMA.json")
+    max_w = anti.get("index_max_words_all_counters")
+    if not _is_strict_int(max_w) or not (1 <= max_w <= INDEX_MAX_WORDS):
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", f"index_max_words_all_counters must be 1..{INDEX_MAX_WORDS}.", "primitives/SCHEMA.json")
+    if anti.get("forbid_per_primitive_markdown") is not True:
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "forbid_per_primitive_markdown must be true.", "primitives/SCHEMA.json")
+    allowed_paths = anti.get("allowed_relative_paths")
+    if not isinstance(allowed_paths, list) or len(allowed_paths) != len(CANONICAL_ALLOWED_PATHS) or set(allowed_paths) != CANONICAL_ALLOWED_PATHS:
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "allowed_relative_paths must equal the exact 11 canonical paths.", "primitives/SCHEMA.json")
+
     domains = data.get("domains")
     if not isinstance(domains, dict) or set(domains.keys()) != set(DOMAIN_ORDER):
         raise PrimitivesError("INVALID_SCHEMA_DOMAINS", "SCHEMA.json must define exactly the 8 fixed domains.", "primitives/SCHEMA.json")
+    for dom in DOMAIN_ORDER:
+        dmeta = domains[dom]
+        if not isinstance(dmeta, dict) or dmeta.get("code") != HARD_DOMAIN_CODES[dom] or dmeta.get("file") != f"domains/{dom}.jsonl":
+            raise PrimitivesError("SCHEMA_CEILING_VIOLATION", f"Domain {dom!r} code/file modified in SCHEMA.json.", "primitives/SCHEMA.json")
+
+    caps = data.get("record_caps")
+    if not isinstance(caps, dict):
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "SCHEMA.json missing record_caps.", "primitives/SCHEMA.json")
+    for k, ceiling in HARD_CAPS.items():
+        v = caps.get(k)
+        if not _is_strict_int(v) or v < 1 or v > ceiling:
+            raise PrimitivesError("SCHEMA_CEILING_VIOLATION", f"record_caps.{k}={v!r} violates hard ceiling 1..{ceiling}.", "primitives/SCHEMA.json")
+    if caps["topo_anchors_min"] > caps["topo_anchors_max"]:
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "topo_anchors_min > topo_anchors_max.", "primitives/SCHEMA.json")
+
+    if data.get("allowed_survival_status") != ["SURVIVED_VERIFIED"]:
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "allowed_survival_status must equal ['SURVIVED_VERIFIED'].", "primitives/SCHEMA.json")
+    for list_field in ("allowed_first_seen_phases", "io_type_vocabulary", "canonical_cross_domain_anchors"):
+        lv = data.get(list_field)
+        if not isinstance(lv, list) or not lv or not all(isinstance(x, str) and x.strip() == x and x for x in lv) or len(set(lv)) != len(lv):
+            raise PrimitivesError("SCHEMA_CEILING_VIOLATION", f"Invalid {list_field} in SCHEMA.json.", "primitives/SCHEMA.json")
+
+    pk = data.get("primitive_required_keys")
+    nk = data.get("ngram_required_keys")
+    if not isinstance(pk, list) or set(pk) != HARD_PRIMITIVE_KEYS or len(pk) != len(HARD_PRIMITIVE_KEYS):
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "primitive_required_keys modified in SCHEMA.json.", "primitives/SCHEMA.json")
+    if not isinstance(nk, list) or set(nk) != HARD_NGRAM_KEYS or len(nk) != len(HARD_NGRAM_KEYS):
+        raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "ngram_required_keys modified in SCHEMA.json.", "primitives/SCHEMA.json")
+
     return data
 
 
 def _check_anti_sprawl(root: Path, schema: Mapping[str, Any]) -> tuple[list[dict[str, str]], int]:
-    """Enforce hard file count <= 12, zero symlinks, zero per-primitive .md files."""
+    """Enforce hard file count <= 12, zero symlinks, zero hardlinks, zero per-primitive .md."""
     pdir = _primitives_dir(root)
     viols: list[dict[str, str]] = []
-    anti = schema.get("anti_sprawl", {})
-    max_files = int(anti.get("max_files_in_primitives_dir", MAX_PRIMITIVES_FILES))
-    allowed = set(anti.get("allowed_relative_paths", ()))
+    max_files = min(int(schema["anti_sprawl"]["max_files_in_primitives_dir"]), MAX_PRIMITIVES_FILES)
+    allowed = set(CANONICAL_ALLOWED_PATHS)
     found_files: set[str] = set()
 
     def _walk(cur: Path, rel_prefix: str) -> None:
@@ -399,7 +705,9 @@ def _check_anti_sprawl(root: Path, schema: Mapping[str, Any]) -> tuple[list[dict
                 _walk(Path(entry.path), rel)
             elif stat.S_ISREG(st.st_mode):
                 found_files.add(rel)
-                if rel.endswith(".md") and rel != "INDEX.md":
+                if st.st_nlink != 1:
+                    viols.append({"code": "HARDLINK_FORBIDDEN", "location": f"primitives/{rel}", "message": f"Hardlinked file (st_nlink={st.st_nlink}) forbidden inside primitives/."})
+                if rel.lower().endswith(".md") and rel != "INDEX.md":
                     viols.append({"code": "PER_PRIMITIVE_MARKDOWN_FORBIDDEN", "location": f"primitives/{rel}", "message": "Per-primitive or extra Markdown files are forbidden under primitives/."})
                 elif rel not in allowed:
                     viols.append({"code": "UNEXPECTED_FILE", "location": f"primitives/{rel}", "message": f"Unexpected file {rel!r} violates zero-sprawl allowlist."})
@@ -413,6 +721,17 @@ def _check_anti_sprawl(root: Path, schema: Mapping[str, Any]) -> tuple[list[dict
         if req not in found_files:
             viols.append({"code": "MISSING_REQUIRED_FILE", "location": f"primitives/{req}", "message": f"Required file primitives/{req} is missing."})
     return viols, len(found_files)
+
+
+def _enforce_anti_sprawl(root: Path, schema: Mapping[str, Any], *, allow_missing_index: bool = False) -> None:
+    sprawl_viols, _ = _check_anti_sprawl(root, schema)
+    if allow_missing_index:
+        sprawl_viols = [
+            v for v in sprawl_viols
+            if not (v["code"] == "MISSING_REQUIRED_FILE" and v["location"] == "primitives/INDEX.md")
+        ]
+    if sprawl_viols:
+        raise PrimitivesError(sprawl_viols[0]["code"], sprawl_viols[0]["message"], sprawl_viols[0]["location"])
 
 
 # --- JSONL Loading & Record Validation ---
@@ -433,7 +752,8 @@ def _load_jsonl_records(pdir: Path, rel_path: str) -> tuple[list[dict[str, Any]]
     if not text.endswith("\n"):
         viols.append({"code": "MISSING_TRAILING_LF", "location": f"primitives/{rel_path}", "message": "Non-empty JSONL must end with LF."})
     records: list[dict[str, Any]] = []
-    for idx, line in enumerate(text.split("\n")[:-1] if text.endswith("\n") else text.split("\n"), 1):
+    raw_lines = text.split("\n")[:-1] if text.endswith("\n") else text.split("\n")
+    for idx, line in enumerate(raw_lines, 1):
         loc = f"primitives/{rel_path}:{idx}"
         if not line.strip():
             viols.append({"code": "BLANK_JSONL_LINE", "location": loc, "message": "Blank line forbidden in append-only JSONL."})
@@ -446,34 +766,73 @@ def _load_jsonl_records(pdir: Path, rel_path: str) -> tuple[list[dict[str, Any]]
         if not isinstance(obj, dict):
             viols.append({"code": "NON_OBJECT_RECORD", "location": loc, "message": "JSONL line must be a JSON object."})
             continue
+        expected_line = canonical_json_bytes(obj).decode("ascii")
+        if line != expected_line:
+            viols.append({
+                "code": "NON_CANONICAL_JSONL_LINE",
+                "location": loc,
+                "message": "JSONL line is not byte-identical to canonical ASCII sorted-key JSON.",
+            })
         records.append(obj)
     return records, viols
+
+
+def _is_placeholder_text(val: str) -> bool:
+    norm = re.sub(r"\s+", " ", val.strip()).lower()
+    alnum = re.sub(r"[^a-z0-9]+", "", norm)
+    non_space = re.sub(r"\s+", "", val)
+    if norm in _PLACEHOLDER_TOKENS or alnum in _PLACEHOLDER_TOKENS:
+        return True
+    if _PLACEHOLDER_PREFIX_RE.match(norm):
+        return True
+    if len(alnum) < 4 or len(non_space) < 5:
+        return True
+    return False
 
 
 def _validate_why_useful(val: Any, *, max_lines: int, max_chars: int, location: str) -> list[dict[str, str]]:
     viols: list[dict[str, str]] = []
     if not isinstance(val, str) or not val.strip():
         return [{"code": "INVALID_WHY_USEFUL", "location": location, "message": "why_useful must be a non-empty string."}]
-    if "\r" in val or "\x00" in val:
-        viols.append({"code": "INVALID_WHY_USEFUL_CHARS", "location": location, "message": "why_useful forbids CR and NUL."})
+    viols.extend(_check_clean_unicode(val, allow_lf=True, location=location))
+    if val != val.strip():
+        viols.append({"code": "WHITESPACE_PADDING_FORBIDDEN", "location": location, "message": "why_useful forbids leading or trailing whitespace."})
     lines = val.split("\n")
-    if len(lines) > max_lines:
-        viols.append({"code": "WHY_USEFUL_LINES_EXCEEDED", "location": location, "message": f"why_useful has {len(lines)} lines (max {max_lines})."})
+    if any(ln != ln.strip() for ln in lines):
+        viols.append({"code": "WHITESPACE_PADDING_FORBIDDEN", "location": location, "message": "why_useful lines forbid leading or trailing whitespace."})
     if any(not ln.strip() for ln in lines):
         viols.append({"code": "WHY_USEFUL_BLANK_LINE", "location": location, "message": "why_useful cannot contain blank lines."})
+    if val.splitlines() != lines:
+        viols.append({"code": "FORBIDDEN_CONTROL_OR_LINEBREAK", "location": location, "message": "why_useful contains non-LF line breaks."})
+    if len(lines) > max_lines or len(val.splitlines()) > max_lines:
+        viols.append({"code": "WHY_USEFUL_LINES_EXCEEDED", "location": location, "message": f"why_useful has {max(len(lines), len(val.splitlines()))} lines (max {max_lines})."})
     if len(val) > max_chars:
         viols.append({"code": "WHY_USEFUL_CHARS_EXCEEDED", "location": location, "message": f"why_useful has {len(val)} chars (max {max_chars})."})
+    if _is_placeholder_text(val):
+        viols.append({"code": "PLACEHOLDER_VALUE_FORBIDDEN", "location": location, "message": "why_useful cannot be a placeholder or trivial stub."})
     return viols
 
 
-def _validate_single_line_str(val: Any, *, field: str, max_chars: int, location: str) -> list[dict[str, str]]:
+def _validate_single_line_str(
+    val: Any,
+    *,
+    field: str,
+    max_chars: int,
+    location: str,
+    reject_placeholder: bool = False,
+) -> list[dict[str, str]]:
     if not isinstance(val, str) or not val.strip():
         return [{"code": f"MISSING_OR_EMPTY_{field.upper()}", "location": location, "message": f"{field} must be a non-empty string."}]
     viols: list[dict[str, str]] = []
-    if "\n" in val or "\r" in val or "\x00" in val:
+    if "\n" in val or "\r" in val:
         viols.append({"code": f"MULTILINE_{field.upper()}_FORBIDDEN", "location": location, "message": f"{field} must be a single line."})
+    viols.extend(_check_clean_unicode(val, allow_lf=False, location=location))
+    if val != val.strip():
+        viols.append({"code": "WHITESPACE_PADDING_FORBIDDEN", "location": location, "message": f"{field} forbids leading or trailing whitespace."})
     if len(val) > max_chars:
         viols.append({"code": f"{field.upper()}_CHARS_EXCEEDED", "location": location, "message": f"{field} length {len(val)} exceeds max {max_chars}."})
+    if reject_placeholder and _is_placeholder_text(val):
+        viols.append({"code": "PLACEHOLDER_VALUE_FORBIDDEN", "location": location, "message": f"{field} cannot be a placeholder or stub (< 5 non-space / < 4 alnum chars)."})
     return viols
 
 
@@ -513,7 +872,7 @@ def validate_primitive_record(
     location: str,
 ) -> list[dict[str, str]]:
     viols: list[dict[str, str]] = []
-    req_keys = set(schema["primitive_required_keys"])
+    req_keys = set(HARD_PRIMITIVE_KEYS)
     rec_keys = set(rec.keys())
     missing = sorted(req_keys - rec_keys)
     extra = sorted(rec_keys - req_keys)
@@ -525,29 +884,29 @@ def validate_primitive_record(
         return viols
 
     caps = schema["record_caps"]
-    code = schema["domains"][expected_domain]["code"]
+    code = HARD_DOMAIN_CODES[expected_domain]
     expected_id = f"PRM-{code}-{expected_seq:03d}"
     if rec.get("id") != expected_id:
         viols.append({"code": "NON_MONOTONIC_ID", "location": location, "message": f"Expected id {expected_id!r}, got {rec.get('id')!r}."})
     if rec.get("domain") != expected_domain:
         viols.append({"code": "DOMAIN_MISMATCH", "location": location, "message": f"Expected domain {expected_domain!r}, got {rec.get('domain')!r}."})
 
-    viols.extend(_validate_single_line_str(rec.get("name"), field="name", max_chars=int(caps["name_max_chars"]), location=location))
-    viols.extend(_validate_why_useful(rec.get("why_useful"), max_lines=int(caps["why_useful_max_lines"]), max_chars=int(caps["why_useful_max_chars"]), location=location))
-    viols.extend(_validate_single_line_str(rec.get("agent_hook"), field="agent_hook", max_chars=int(caps["agent_hook_max_chars"]), location=location))
-    viols.extend(_validate_single_line_str(rec.get("centaur_hook"), field="centaur_hook", max_chars=int(caps["centaur_hook_max_chars"]), location=location))
-    viols.extend(_validate_single_line_str(rec.get("evidence_ref"), field="evidence_ref", max_chars=int(caps["evidence_ref_max_chars"]), location=location))
+    viols.extend(_validate_single_line_str(rec.get("name"), field="name", max_chars=min(int(caps["name_max_chars"]), HARD_CAPS["name_max_chars"]), location=location, reject_placeholder=True))
+    viols.extend(_validate_why_useful(rec.get("why_useful"), max_lines=min(int(caps["why_useful_max_lines"]), HARD_CAPS["why_useful_max_lines"]), max_chars=min(int(caps["why_useful_max_chars"]), HARD_CAPS["why_useful_max_chars"]), location=location))
+    viols.extend(_validate_single_line_str(rec.get("agent_hook"), field="agent_hook", max_chars=min(int(caps["agent_hook_max_chars"]), HARD_CAPS["agent_hook_max_chars"]), location=location, reject_placeholder=True))
+    viols.extend(_validate_single_line_str(rec.get("centaur_hook"), field="centaur_hook", max_chars=min(int(caps["centaur_hook_max_chars"]), HARD_CAPS["centaur_hook_max_chars"]), location=location, reject_placeholder=True))
+    viols.extend(_validate_single_line_str(rec.get("evidence_ref"), field="evidence_ref", max_chars=min(int(caps["evidence_ref_max_chars"]), HARD_CAPS["evidence_ref_max_chars"]), location=location, reject_placeholder=True))
     viols.extend(_validate_io_types(rec.get("io_types"), vocab=set(schema["io_type_vocabulary"]), location=location))
 
-    if rec.get("survival_status") not in set(schema["allowed_survival_status"]):
+    if rec.get("survival_status") != "SURVIVED_VERIFIED":
         viols.append({"code": "INVALID_SURVIVAL_STATUS", "location": location, "message": f"survival_status must be SURVIVED_VERIFIED, got {rec.get('survival_status')!r}."})
     if rec.get("first_seen_phase") not in set(schema["allowed_first_seen_phases"]):
         viols.append({"code": "INVALID_FIRST_SEEN_PHASE", "location": location, "message": f"Unknown first_seen_phase {rec.get('first_seen_phase')!r}."})
     viols.extend(_validate_topo_anchors(
         rec.get("topo_anchors"),
         allowed=set(schema["canonical_cross_domain_anchors"]),
-        min_n=int(caps["topo_anchors_min"]),
-        max_n=int(caps["topo_anchors_max"]),
+        min_n=max(int(caps["topo_anchors_min"]), 1),
+        max_n=min(int(caps["topo_anchors_max"]), HARD_CAPS["topo_anchors_max"]),
         location=location,
     ))
 
@@ -558,6 +917,7 @@ def validate_primitive_record(
     if not isinstance(obs_sha, str) or not HEX64_RE.match(obs_sha) or obs_sha != exp_sha:
         viols.append({"code": "HASH_CHAIN_RECORD_MISMATCH", "location": location, "message": f"record_sha256 mismatch (expected {exp_sha}, got {obs_sha!r})."})
 
+    viols.extend(_check_clean_unicode_obj(rec, allow_lf_keys=frozenset({"why_useful"}), location=location))
     viols.extend(scan_leaks_obj(rec, location=location))
     return viols
 
@@ -572,7 +932,14 @@ def validate_ngram_record(
     location: str,
 ) -> list[dict[str, str]]:
     viols: list[dict[str, str]] = []
-    req_keys = set(schema["ngram_required_keys"])
+    # Check unknown primitive IDs before key-presence bailout so error code is exact.
+    seq_pre = rec.get("sequence")
+    if isinstance(seq_pre, list) and all(isinstance(x, str) for x in seq_pre):
+        missing_pids_pre = [pid for pid in seq_pre if pid not in primitives_by_id]
+        if missing_pids_pre:
+            viols.append({"code": "UNKNOWN_PRIMITIVE_IN_NGRAM", "location": location, "message": f"Unknown primitive IDs: {missing_pids_pre}"})
+
+    req_keys = set(HARD_NGRAM_KEYS)
     rec_keys = set(rec.keys())
     missing = sorted(req_keys - rec_keys)
     extra = sorted(rec_keys - req_keys)
@@ -600,9 +967,7 @@ def validate_ngram_record(
         if len(set(seq)) != len(seq):
             viols.append({"code": "NGRAM_REPEATED_PRIMITIVE", "location": location, "message": "sequence cannot repeat a primitive ID."})
         missing_pids = [pid for pid in seq if pid not in primitives_by_id]
-        if missing_pids:
-            viols.append({"code": "UNKNOWN_PRIMITIVE_IN_NGRAM", "location": location, "message": f"Unknown primitive IDs: {missing_pids}"})
-        elif len(seq) >= 2:
+        if not missing_pids and len(seq) >= 2:
             for idx in range(len(seq) - 1):
                 left = primitives_by_id[seq[idx]]
                 right = primitives_by_id[seq[idx + 1]]
@@ -618,20 +983,20 @@ def validate_ngram_record(
             if rec.get("io_types") != exp_io:
                 viols.append({"code": "NGRAM_IO_TYPES_MISMATCH", "location": location, "message": f"Expected io_types={exp_io}, got {rec.get('io_types')!r}."})
 
-    viols.extend(_validate_single_line_str(rec.get("name"), field="name", max_chars=int(caps["name_max_chars"]), location=location))
-    viols.extend(_validate_why_useful(rec.get("why_useful"), max_lines=int(caps["why_useful_max_lines"]), max_chars=int(caps["why_useful_max_chars"]), location=location))
-    viols.extend(_validate_single_line_str(rec.get("agent_hook"), field="agent_hook", max_chars=int(caps["agent_hook_max_chars"]), location=location))
-    viols.extend(_validate_single_line_str(rec.get("centaur_hook"), field="centaur_hook", max_chars=int(caps["centaur_hook_max_chars"]), location=location))
-    viols.extend(_validate_single_line_str(rec.get("verification_receipt"), field="verification_receipt", max_chars=int(caps["verification_receipt_max_chars"]), location=location))
+    viols.extend(_validate_single_line_str(rec.get("name"), field="name", max_chars=min(int(caps["name_max_chars"]), HARD_CAPS["name_max_chars"]), location=location, reject_placeholder=True))
+    viols.extend(_validate_why_useful(rec.get("why_useful"), max_lines=min(int(caps["why_useful_max_lines"]), HARD_CAPS["why_useful_max_lines"]), max_chars=min(int(caps["why_useful_max_chars"]), HARD_CAPS["why_useful_max_chars"]), location=location))
+    viols.extend(_validate_single_line_str(rec.get("agent_hook"), field="agent_hook", max_chars=min(int(caps["agent_hook_max_chars"]), HARD_CAPS["agent_hook_max_chars"]), location=location, reject_placeholder=True))
+    viols.extend(_validate_single_line_str(rec.get("centaur_hook"), field="centaur_hook", max_chars=min(int(caps["centaur_hook_max_chars"]), HARD_CAPS["centaur_hook_max_chars"]), location=location, reject_placeholder=True))
+    viols.extend(_validate_single_line_str(rec.get("verification_receipt"), field="verification_receipt", max_chars=min(int(caps["verification_receipt_max_chars"]), HARD_CAPS["verification_receipt_max_chars"]), location=location, reject_placeholder=True))
     viols.extend(_validate_io_types(rec.get("io_types"), vocab=set(schema["io_type_vocabulary"]), location=location))
 
-    if rec.get("survival_status") not in set(schema["allowed_survival_status"]):
+    if rec.get("survival_status") != "SURVIVED_VERIFIED":
         viols.append({"code": "INVALID_SURVIVAL_STATUS", "location": location, "message": f"survival_status must be SURVIVED_VERIFIED, got {rec.get('survival_status')!r}."})
     viols.extend(_validate_topo_anchors(
         rec.get("topo_anchors"),
         allowed=set(schema["canonical_cross_domain_anchors"]),
-        min_n=int(caps["topo_anchors_min"]),
-        max_n=int(caps["topo_anchors_max"]),
+        min_n=max(int(caps["topo_anchors_min"]), 1),
+        max_n=min(int(caps["topo_anchors_max"]), HARD_CAPS["topo_anchors_max"]),
         location=location,
     ))
 
@@ -642,6 +1007,7 @@ def validate_ngram_record(
     if not isinstance(obs_sha, str) or not HEX64_RE.match(obs_sha) or obs_sha != exp_sha:
         viols.append({"code": "HASH_CHAIN_RECORD_MISMATCH", "location": location, "message": f"record_sha256 mismatch (expected {exp_sha}, got {obs_sha!r})."})
 
+    viols.extend(_check_clean_unicode_obj(rec, allow_lf_keys=frozenset({"why_useful"}), location=location))
     viols.extend(scan_leaks_obj(rec, location=location))
     return viols
 
@@ -655,7 +1021,7 @@ def load_ratchet_state(root: Path) -> tuple[dict[str, Any], dict[str, list[dict[
     seen_names: dict[str, str] = {}
 
     for dom in DOMAIN_ORDER:
-        rel = schema["domains"][dom]["file"]
+        rel = f"domains/{dom}.jsonl"
         recs, rviols = _load_jsonl_records(pdir, rel)
         viols.extend(rviols)
         by_domain[dom] = recs
@@ -800,7 +1166,7 @@ def enumerate_ngram_candidates(
     return out
 
 
-# --- Auto-Generated Compact INDEX.md (<= 400 words, Clean-Markdown) ---
+# --- Auto-Generated Compact INDEX.md (<= 400 words, 3/2/1 Clean-Markdown) ---
 
 
 def build_index_markdown(
@@ -825,14 +1191,12 @@ def build_index_markdown(
         "# FRM Primitives Ratchet Index\n\n"
         "## Executive Summary\n\n"
         "### Categories\n\n"
-        "- Eight append-only hash-chained domain ledgers with typed `in -> out` contracts\n"
-        "- Paired deterministic agent and centaur hooks for each surviving primitive\n"
+        "- Eight append-only hash-chained domain ledgers with typed contracts and paired agent/centaur hooks\n"
         "- Typed N-gram composition ratchet in [composed_ngrams.jsonl](ngrams/composed_ngrams.jsonl)\n\n"
         "### Facts\n\n"
-        f"- Verified surviving primitives total `{total_prims}` across `8` fixed domains\n"
-        f"- Verified N-gram compositions total `{len(ngrams)}` (`{k2_count}` 2-grams and `{k3_count}` 3-grams)\n"
-        f"- Untried type-compatible candidates total `{cand2_count}` 2-grams and `{cand3_count}` 3-grams\n"
-        "- Anti-sprawl validation caps `primitives/` at `11` regular files governed by [SCHEMA.json](SCHEMA.json)\n\n"
+        f"- Verified surviving primitives total `{total_prims}` across `8` domains governed by [SCHEMA.json](SCHEMA.json)\n"
+        f"- Verified N-grams total `{len(ngrams)}` (`{k2_count}` 2-grams and `{k3_count}` 3-grams)\n"
+        f"- Untried type-compatible candidates total `{cand2_count}` 2-grams and `{cand3_count}` 3-grams within `11` allowed files\n\n"
         "**Backing Sources:** [SCHEMA.json](SCHEMA.json), [composed_ngrams.jsonl](ngrams/composed_ngrams.jsonl), "
         "[frm_primitives.py](../frm_primitives.py), [README.md](../README.md)\n\n"
         "## Domain Counts\n\n"
@@ -855,6 +1219,7 @@ def build_index_markdown(
 
 def render_index(root: Path) -> dict[str, Any]:
     schema, by_domain, ngrams, viols = load_ratchet_state(root)
+    _enforce_anti_sprawl(root, schema, allow_missing_index=True)
     if viols:
         raise PrimitivesError("RATCHET_INVALID", f"Cannot render INDEX.md while ratchet has {len(viols)} violations.")
     md = build_index_markdown(schema, by_domain, ngrams)
@@ -862,7 +1227,7 @@ def render_index(root: Path) -> dict[str, Any]:
     if leaks:
         raise PrimitivesError(leaks[0]["code"], leaks[0]["message"], leaks[0]["location"])
     counts = count_words_all_three(md)
-    cap = int(schema["anti_sprawl"].get("index_max_words_all_counters", INDEX_MAX_WORDS))
+    cap = min(int(schema["anti_sprawl"]["index_max_words_all_counters"]), INDEX_MAX_WORDS)
     for k_name, w_val in counts.items():
         if w_val > cap:
             raise PrimitivesError("INDEX_WORD_CAP_EXCEEDED", f"Generated INDEX.md {k_name}={w_val} > {cap}.", "primitives/INDEX.md")
@@ -909,12 +1274,13 @@ def validate_ratchet(root: Path) -> dict[str, Any]:
     try:
         idx_text = _open_nofollow_read(pdir, "INDEX.md")
         idx_counts = count_words_all_three(idx_text)
-        cap = int(schema["anti_sprawl"].get("index_max_words_all_counters", INDEX_MAX_WORDS))
+        cap = min(int(schema["anti_sprawl"]["index_max_words_all_counters"]), INDEX_MAX_WORDS)
         for k_name, w_val in idx_counts.items():
             if w_val > cap:
                 viols.append({"code": "INDEX_WORD_CAP_EXCEEDED", "location": "primitives/INDEX.md", "message": f"INDEX.md {k_name}={w_val} exceeds cap {cap}."})
         if "certifies_zero_unknowns: false" not in idx_text:
             viols.append({"code": "INDEX_MISSING_EPISTEMIC_FLAG", "location": "primitives/INDEX.md", "message": "INDEX.md missing certifies_zero_unknowns: false."})
+        viols.extend(_check_clean_unicode(idx_text, allow_lf=True, location="primitives/INDEX.md"))
         viols.extend(scan_leaks_text(idx_text, location="primitives/INDEX.md"))
         if not state_viols:
             expected_idx = build_index_markdown(schema, by_domain, ngrams)
@@ -933,7 +1299,7 @@ def validate_ratchet(root: Path) -> dict[str, Any]:
         "passed": passed,
         "exit_code": EXIT_PASS if passed else EXIT_FAIL,
         "primitives_file_count": file_count,
-        "max_primitives_files": int(schema["anti_sprawl"]["max_files_in_primitives_dir"]),
+        "max_primitives_files": min(int(schema["anti_sprawl"]["max_files_in_primitives_dir"]), MAX_PRIMITIVES_FILES),
         "total_primitives": total_prims,
         "domain_counts": domain_counts,
         "total_verified_ngrams": len(ngrams),
@@ -952,9 +1318,7 @@ def _read_record_input(spec: str) -> dict[str, Any]:
         loc = "<stdin>"
     else:
         p = Path(spec)
-        if not p.exists() or p.is_symlink() or not p.is_file():
-            raise PrimitivesError("INVALID_RECORD_INPUT", f"Record file missing or symlink: {spec}", spec)
-        raw = p.read_text(encoding="utf-8")
+        raw = _open_input_path_nofollow_read(p, location=p.name or "record_json")
         loc = p.name
     obj = loads_strict_json(raw, location=loc)
     if not isinstance(obj, dict):
@@ -964,10 +1328,7 @@ def _read_record_input(spec: str) -> dict[str, Any]:
 
 def append_primitive(root: Path, *, domain: str, record: Mapping[str, Any]) -> dict[str, Any]:
     schema, by_domain, ngrams, existing_viols = load_ratchet_state(root)
-    sprawl_viols, _ = _check_anti_sprawl(root, schema)
-    sprawl_hard = [v for v in sprawl_viols if not (v["code"] == "MISSING_REQUIRED_FILE" and v["location"] == "primitives/INDEX.md")]
-    if sprawl_hard:
-        raise PrimitivesError(sprawl_hard[0]["code"], sprawl_hard[0]["message"], sprawl_hard[0]["location"])
+    _enforce_anti_sprawl(root, schema, allow_missing_index=True)
     if existing_viols:
         raise PrimitivesError("EXISTING_RATCHET_INVALID", f"Existing ratchet has {len(existing_viols)} violations; refusing append.")
     if domain not in schema["domains"]:
@@ -977,7 +1338,7 @@ def append_primitive(root: Path, *, domain: str, record: Mapping[str, Any]) -> d
 
     existing = by_domain[domain]
     next_seq = len(existing) + 1
-    code = schema["domains"][domain]["code"]
+    code = HARD_DOMAIN_CODES[domain]
     next_id = f"PRM-{code}-{next_seq:03d}"
     prev_sha = existing[-1]["record_sha256"] if existing else "GENESIS"
 
@@ -1008,10 +1369,10 @@ def append_primitive(root: Path, *, domain: str, record: Mapping[str, Any]) -> d
             if _norm_name(old["name"]) == cand_norm:
                 raise PrimitivesError("DUPLICATE_PRIMITIVE_NAME", f"Duplicate primitive name {cand['name']!r} (matches {old['id']}).")
 
-    rel = schema["domains"][domain]["file"]
+    rel = f"domains/{domain}.jsonl"
     target = _primitives_dir(root) / rel
     updated_rows = list(existing) + [cand]
-    body = "".join(canonical_json_bytes(r).decode("utf-8") + "\n" for r in updated_rows)
+    body = "".join(canonical_json_bytes(r).decode("ascii") + "\n" for r in updated_rows)
     _atomic_write_text(target, body)
     idx_res = render_index(root)
     return {
@@ -1030,10 +1391,7 @@ def append_primitive(root: Path, *, domain: str, record: Mapping[str, Any]) -> d
 
 def append_ngram(root: Path, *, record: Mapping[str, Any]) -> dict[str, Any]:
     schema, by_domain, ngrams, existing_viols = load_ratchet_state(root)
-    sprawl_viols, _ = _check_anti_sprawl(root, schema)
-    sprawl_hard = [v for v in sprawl_viols if not (v["code"] == "MISSING_REQUIRED_FILE" and v["location"] == "primitives/INDEX.md")]
-    if sprawl_hard:
-        raise PrimitivesError(sprawl_hard[0]["code"], sprawl_hard[0]["message"], sprawl_hard[0]["location"])
+    _enforce_anti_sprawl(root, schema, allow_missing_index=True)
     if existing_viols:
         raise PrimitivesError("EXISTING_RATCHET_INVALID", f"Existing ratchet has {len(existing_viols)} violations; refusing append.")
     prims_by_id = {p["id"]: p for dom in DOMAIN_ORDER for p in by_domain[dom]}
@@ -1045,8 +1403,11 @@ def append_ngram(root: Path, *, record: Mapping[str, Any]) -> dict[str, Any]:
     cand.setdefault("id", next_id)
     seq = cand.get("sequence")
     if isinstance(seq, list) and all(isinstance(x, str) for x in seq):
+        missing_pids = [pid for pid in seq if pid not in prims_by_id]
+        if missing_pids:
+            raise PrimitivesError("UNKNOWN_PRIMITIVE_IN_NGRAM", f"Unknown primitive IDs: {missing_pids}", "append_ngram")
         cand.setdefault("k", len(seq))
-        if seq and all(x in prims_by_id for x in seq) and "io_types" not in cand:
+        if seq and "io_types" not in cand:
             cand["io_types"] = {
                 "in": prims_by_id[seq[0]]["io_types"]["in"],
                 "out": prims_by_id[seq[-1]]["io_types"]["out"],
@@ -1076,7 +1437,7 @@ def append_ngram(root: Path, *, record: Mapping[str, Any]) -> dict[str, Any]:
 
     target = _primitives_dir(root) / "ngrams/composed_ngrams.jsonl"
     updated_rows = list(ngrams) + [cand]
-    body = "".join(canonical_json_bytes(r).decode("utf-8") + "\n" for r in updated_rows)
+    body = "".join(canonical_json_bytes(r).decode("ascii") + "\n" for r in updated_rows)
     _atomic_write_text(target, body)
     idx_res = render_index(root)
     return {
@@ -1096,6 +1457,25 @@ def append_ngram(root: Path, *, record: Mapping[str, Any]) -> dict[str, Any]:
 # --- Query ---
 
 
+def _validate_filter_args(
+    schema: Mapping[str, Any],
+    *,
+    domain: str | None = None,
+    anchor: str | None = None,
+    in_type: str | None = None,
+    out_type: str | None = None,
+) -> None:
+    if domain is not None and domain not in schema["domains"]:
+        raise PrimitivesError("UNKNOWN_DOMAIN", f"Unknown domain {domain!r}.", "cli")
+    if anchor is not None and anchor not in set(schema["canonical_cross_domain_anchors"]):
+        raise PrimitivesError("UNKNOWN_TOPO_ANCHOR", f"Unknown --anchor {anchor!r}.", "cli")
+    vocab = set(schema["io_type_vocabulary"])
+    if in_type is not None and in_type not in vocab:
+        raise PrimitivesError("UNKNOWN_IO_TYPE_TAG", f"Unknown --in-type {in_type!r}.", "cli")
+    if out_type is not None and out_type not in vocab:
+        raise PrimitivesError("UNKNOWN_IO_TYPE_TAG", f"Unknown --out-type {out_type!r}.", "cli")
+
+
 def query_primitives(
     root: Path,
     *,
@@ -1107,10 +1487,10 @@ def query_primitives(
     include_ngrams: bool = False,
 ) -> dict[str, Any]:
     schema, by_domain, ngrams, viols = load_ratchet_state(root)
+    _enforce_anti_sprawl(root, schema, allow_missing_index=False)
     if viols:
         raise PrimitivesError("RATCHET_INVALID", f"Ratchet failed validation ({len(viols)} violations).")
-    if domain is not None and domain not in schema["domains"]:
-        raise PrimitivesError("UNKNOWN_DOMAIN", f"Unknown domain {domain!r}.")
+    _validate_filter_args(schema, domain=domain, anchor=anchor, in_type=in_type, out_type=out_type)
     needle = text.lower() if text else None
 
     matches: list[dict[str, Any]] = []
@@ -1183,18 +1563,29 @@ def query_primitives(
 # --- Topological Primitives Map Fragment Exporter (schema_v1.json) ---
 
 
+def _validate_iso_utc(ts: str) -> None:
+    if not isinstance(ts, str) or not ISO_UTC_RE.match(ts):
+        raise PrimitivesError("INVALID_TIMESTAMP", f"created_utc must match YYYY-MM-DDTHH:MM:SSZ, got {ts!r}.", "cli")
+    try:
+        datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise PrimitivesError("INVALID_TIMESTAMP", f"Invalid calendar UTC timestamp {ts!r}: {exc}", "cli") from exc
+
+
 def export_topo_fragment(
     root: Path,
     *,
     out_path: Path,
     created_utc: str = DEFAULT_CREATED_UTC,
 ) -> dict[str, Any]:
+    _validate_iso_utc(created_utc)
+    schema = load_schema(root)
+    _enforce_anti_sprawl(root, schema, allow_missing_index=False)
     val_report = validate_ratchet(root)
     if not val_report["passed"]:
         raise PrimitivesError("RATCHET_INVALID", f"Cannot export topo fragment while validate fails ({len(val_report['violations'])} violations).")
-    schema, by_domain, ngrams, _ = load_ratchet_state(root)
+    _, by_domain, ngrams, _ = load_ratchet_state(root)
 
-    # Collect deterministic grounded citations from evidence_ref and verification_receipt + core tools.
     citation_index: dict[str, str] = {}
     citations: list[dict[str, str]] = []
 
@@ -1210,7 +1601,6 @@ def export_topo_fragment(
             })
         return citation_index[ref]
 
-    # Core open tools (verified SPDX licenses in cleanroom repo and sibling MIT package)
     open_tools_spec = [
         ("FRM-TOOL-01", "frm_ratchet.py", "Apache-2.0", "frm-tools/frm_ratchet.py", ["ANCHOR:FRM:STAGE4_DISCRIMINATE", "ANCHOR:VL:MONOTONIC_COMMIT_OR_KEEP"]),
         ("FRM-TOOL-02", "frm_experiment_gate.py", "Apache-2.0", "frm-tools/frm_experiment_gate.py", ["ANCHOR:FRM:STAGE2_BREAK", "ANCHOR:FRM:STAGE6_OPERATIONALIZE"]),
@@ -1220,8 +1610,27 @@ def export_topo_fragment(
     ]
 
     nodes: list[dict[str, Any]] = []
-    edges: list[dict[str, Any]] = []
+    edges_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+    edge_order: list[tuple[str, str, str]] = []
     prim_to_node: dict[str, str] = {}
+
+    def _add_edge(source: str, target: str, relation: str, rationale: str, cid: str) -> None:
+        key = (source, target, relation)
+        if key not in edges_map:
+            edge_order.append(key)
+            edges_map[key] = {
+                "source": source,
+                "target": target,
+                "relation": relation,
+                "rationales": [rationale],
+                "citation_ids": [cid],
+            }
+        else:
+            ent = edges_map[key]
+            if rationale not in ent["rationales"]:
+                ent["rationales"].append(rationale)
+            if cid not in ent["citation_ids"]:
+                ent["citation_ids"].append(cid)
 
     for tid, tname, spdx, tref, tanchors in open_tools_spec:
         cid = _intern_citation(tref, "open_tool_source")
@@ -1243,7 +1652,6 @@ def export_topo_fragment(
             "summary": f"Zero-dependency pure-stdlib verification tool ({spdx}).",
         })
 
-    # Primitive nodes
     prim_counter = 0
     for dom in DOMAIN_ORDER:
         dmeta = _DOMAIN_TOPO_META[dom]
@@ -1271,19 +1679,11 @@ def export_topo_fragment(
                 "citation_ids": [cid],
                 "summary": p["why_useful"],
             })
-            # Link implementing open tool when referenced in agent_hook/evidence_ref
             hook_and_ref = f"{p['agent_hook']} {p['evidence_ref']}"
             for tid, tname, _, _, _ in open_tools_spec:
                 if tname in hook_and_ref or (tname == "atlas-audit-hygiene" and "atlas_audit_hygiene" in hook_and_ref):
-                    edges.append({
-                        "source": tid,
-                        "target": nid,
-                        "relation": "IMPLEMENTS",
-                        "rationale": f"{tname} implements deterministic execution hook for {p['id']}.",
-                        "citation_ids": [cid],
-                    })
+                    _add_edge(tid, nid, "IMPLEMENTS", f"{tname} implements deterministic execution hook for {p['id']}.", cid)
 
-    # Verified N-gram seam nodes and directed composition edges
     for idx, ng in enumerate(ngrams, 1):
         sid = f"FRM-SEAM-{idx:03d}"
         cid = _intern_citation(ng["verification_receipt"], "ngram_verification_receipt")
@@ -1306,23 +1706,22 @@ def export_topo_fragment(
             "summary": ng["why_useful"],
         })
         for pid in ng["sequence"]:
-            edges.append({
-                "source": sid,
-                "target": prim_to_node[pid],
-                "relation": "REQUIRES",
-                "rationale": f"Verified {ng['k']}-gram {ng['id']} composes surviving primitive {pid}.",
-                "citation_ids": [cid],
-            })
+            _add_edge(sid, prim_to_node[pid], "REQUIRES", f"Verified {ng['k']}-gram {ng['id']} composes surviving primitive {pid}.", cid)
         for pos in range(len(ng["sequence"]) - 1):
             a_pid = ng["sequence"][pos]
             b_pid = ng["sequence"][pos + 1]
-            edges.append({
-                "source": prim_to_node[a_pid],
-                "target": prim_to_node[b_pid],
-                "relation": "REFINES",
-                "rationale": f"Typed seam in {ng['id']}: {a_pid}.out feeds {b_pid}.in.",
-                "citation_ids": [cid],
-            })
+            _add_edge(prim_to_node[a_pid], prim_to_node[b_pid], "REFINES", f"Typed seam in {ng['id']}: {a_pid}.out feeds {b_pid}.in.", cid)
+
+    edges: list[dict[str, Any]] = []
+    for key in edge_order:
+        ent = edges_map[key]
+        edges.append({
+            "source": ent["source"],
+            "target": ent["target"],
+            "relation": ent["relation"],
+            "rationale": "; ".join(ent["rationales"]),
+            "citation_ids": sorted(ent["citation_ids"]),
+        })
 
     nodes_by_kind: dict[str, int] = {}
     for n in nodes:
@@ -1383,6 +1782,16 @@ def _emit(payload: Mapping[str, Any]) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=True, allow_nan=False))
 
 
+def _resolve_root_nofollow(raw_root: str) -> Path:
+    p = Path(raw_root)
+    if p == Path("."):
+        return Path.cwd()
+    dfd, _ = _walk_open_dir_nofollow(p, location="root", allow_missing_tail=False)
+    assert dfd is not None
+    os.close(dfd)
+    return p.resolve()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="frm_primitives.py",
@@ -1426,7 +1835,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp = sub.add_parser("export-topo-fragment", help="Export schema_v1 topological map fragment JSON.")
     p_exp.add_argument("--root", default=".", help="FRM Tools workspace root.")
     p_exp.add_argument("--out", required=True, help="Destination fragment JSON path.")
-    p_exp.add_argument("--created-utc", default=DEFAULT_CREATED_UTC, help="Deterministic UTC timestamp.")
+    p_exp.add_argument("--created-utc", default=DEFAULT_CREATED_UTC, help="Deterministic UTC timestamp (YYYY-MM-DDTHH:MM:SSZ).")
 
     return parser
 
@@ -1450,8 +1859,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         })
         return EXIT_FAIL
 
-    root = Path(args.root).resolve()
     try:
+        root = _resolve_root_nofollow(args.root)
         if args.command == "validate":
             rep = validate_ratchet(root)
             _emit(rep)
@@ -1487,9 +1896,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit(rep)
             return EXIT_PASS
         if args.command == "ngram-candidates":
-            _, by_domain, ngrams, viols = load_ratchet_state(root)
+            if args.limit < 0:
+                raise PrimitivesError("INVALID_LIMIT", f"--limit must be >= 0, got {args.limit}.", "cli")
+            schema, by_domain, ngrams, viols = load_ratchet_state(root)
+            _enforce_anti_sprawl(root, schema, allow_missing_index=False)
             if viols:
                 raise PrimitivesError("RATCHET_INVALID", f"Ratchet failed validation ({len(viols)} violations).")
+            _validate_filter_args(schema, domain=args.domain, in_type=args.in_type, out_type=args.out_type)
             cands = enumerate_ngram_candidates(
                 by_domain,
                 ngrams,

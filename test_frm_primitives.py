@@ -7,7 +7,6 @@ import sys
 
 sys.dont_write_bytecode = True
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -109,7 +108,7 @@ class TestFrmPrimitivesLiveRepo(unittest.TestCase):
         for item in c3["candidates"]:
             self.assertIn("topology_geometry", item["domains"])
 
-    def test_live_export_topo_fragment_deterministic(self) -> None:
+    def test_live_export_topo_fragment_deterministic_and_unique_edges(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out1 = Path(td) / "frag1.json"
             out2 = Path(td) / "frag2.json"
@@ -131,11 +130,31 @@ class TestFrmPrimitivesLiveRepo(unittest.TestCase):
                     self.assertIn(cid, cit_ids)
                 if node["kind"] == "open_tool":
                     self.assertIn("spdx_license", node)
+            # MIN-3: strictly unique (source, target, relation) tuples
+            seen_edges: set[tuple[str, str, str]] = set()
             for edge in frag["edges"]:
                 self.assertIn(edge["source"], node_ids)
                 self.assertIn(edge["target"], node_ids)
                 for cid in edge["citation_ids"]:
                     self.assertIn(cid, cit_ids)
+                key = (edge["source"], edge["target"], edge["relation"])
+                self.assertNotIn(key, seen_edges, f"Duplicate edge {key}")
+                seen_edges.add(key)
+
+    def test_mod5_and_min1_live_repo_factual_and_hook_hygiene(self) -> None:
+        _, by_domain, _, viols = fp.load_ratchet_state(REPO_ROOT)
+        self.assertEqual(viols, [])
+        all_prims = {p["id"]: p for dom in fp.DOMAIN_ORDER for p in by_domain[dom]}
+        # MOD-5: PRM-LOG-002 accurately describes chemistry_state_reference._loads
+        self.assertNotIn("surrogate", all_prims["PRM-LOG-002"]["why_useful"].lower())
+        # MOD-5: zero broken python3 -I -c module imports
+        for pid, p in all_prims.items():
+            self.assertNotIn("python3 -I -c", p["agent_hook"], f"{pid} uses broken -I -c")
+        # MIN-1: secondary evidence refs and explicit python3 -B on chained hooks
+        self.assertIn("exp3q_murp_lfg_jenga_20261214/TOP_PAGE_SUMMARY.md", all_prims["PRM-STAT-002"]["evidence_ref"])
+        self.assertIn("exp3_fragility_mask_stage0_20261214/TOP_PAGE_SUMMARY.md", all_prims["PRM-LOG-003"]["evidence_ref"])
+        self.assertIn("&& python3 -B frm_experiment_gate.py", all_prims["PRM-VER-005"]["agent_hook"])
+        self.assertIn("&& python3 -B frm_ratchet.py", all_prims["PRM-SYS-004"]["agent_hook"])
 
 
 class TestFrmPrimitivesAdversarial(unittest.TestCase):
@@ -165,7 +184,6 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
         self.assertEqual(c3, 0, r3)
         self.assertEqual(r3["appended_id"], "PRM-STAT-001")
 
-        # 2-gram candidate exists before append-ngram
         cc, rc = _run_cli(["ngram-candidates", "--root", str(self.root), "--k", "2"])
         self.assertEqual(cc, 0, rc)
         seqs = [x["sequence"] for x in rc["candidates"]]
@@ -186,12 +204,10 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
         self.assertEqual(cn, 0, rn)
         self.assertEqual(rn["appended_id"], "NGRAM-001")
 
-        # Now removed from ngram-candidates
         cc2, rc2 = _run_cli(["ngram-candidates", "--root", str(self.root), "--k", "2"])
         self.assertEqual(cc2, 0, rc2)
         self.assertNotIn(["PRM-VER-001", "PRM-VER-002"], [x["sequence"] for x in rc2["candidates"]])
 
-        # Valid 3-gram
         ng3 = {
             "sequence": ["PRM-VER-001", "PRM-VER-002", "PRM-STAT-001"],
             "name": "Freeze to Split to Holm",
@@ -209,8 +225,228 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
         cv, rv = _run_cli(["validate", "--root", str(self.root)])
         self.assertEqual(cv, 0, rv)
 
+    def test_crit1_reject_non_lf_linebreaks_controls_ansi_and_bidi(self) -> None:
+        # Non-LF line breaks smuggling >3 lines in why_useful
+        for sep in ("\x0c", "\x0b", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            p = _make_sample_primitive(why_useful=sep.join(["Line1", "Line2", "Line3", "Line4", "Line5"]))
+            c, r = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(p))
+            self.assertEqual(c, 2, f"Failed to block sep {sep!r}: {r}")
+            self.assertEqual(r["violations"][0]["code"], "FORBIDDEN_CONTROL_OR_LINEBREAK")
+
+        # Multiline hook smuggling via non-LF breaks
+        for sep in ("\x0c", "\u2028", "\x85"):
+            p = _make_sample_primitive(agent_hook=f"cmd_one{sep}cmd_two")
+            c, r = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(p))
+            self.assertEqual(c, 2, r)
+            self.assertEqual(r["violations"][0]["code"], "FORBIDDEN_CONTROL_OR_LINEBREAK")
+
+        # ANSI escape in agent_hook and BiDi override in name
+        p_ansi = _make_sample_primitive(agent_hook="\x1b[31mpython3 -B tool.py\x1b[0m")
+        c_ansi, r_ansi = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(p_ansi))
+        self.assertEqual(c_ansi, 2)
+        self.assertEqual(r_ansi["violations"][0]["code"], "FORBIDDEN_CONTROL_OR_LINEBREAK")
+
+        p_bidi = _make_sample_primitive(name="Safe\u202eReversed Name")
+        c_bidi, r_bidi = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(p_bidi))
+        self.assertEqual(c_bidi, 2)
+        self.assertEqual(r_bidi["violations"][0]["code"], "FORBIDDEN_INVISIBLE_UNICODE")
+
+        # Direct JSONL injection with recomputed valid hash caught by validate
+        jpath = self.root / "primitives" / "domains" / "logic_reasoning.jsonl"
+        smuggled = _make_sample_primitive(why_useful="A\u2028B\u2028C\u2028D")
+        smuggled.update({"id": "PRM-LOG-001", "domain": "logic_reasoning", "prev_sha256": "GENESIS"})
+        smuggled["record_sha256"] = fp.compute_record_sha256(smuggled)
+        jpath.write_text(fp.canonical_json_bytes(smuggled).decode("ascii") + "\n", encoding="utf-8")
+        cv, rv = _run_cli(["validate", "--root", str(self.root)])
+        self.assertEqual(cv, 2)
+        self.assertIn("FORBIDDEN_CONTROL_OR_LINEBREAK", {v["code"] for v in rv["violations"]})
+
+    def test_crit2_reject_zero_width_cf_and_split_leak_bypass(self) -> None:
+        # Zero-width / BOM hooks and blank-line smuggling
+        for bad in (
+            _make_sample_primitive(agent_hook="\u200b"),
+            _make_sample_primitive(centaur_hook="\ufeff"),
+            _make_sample_primitive(why_useful="\u200b"),
+            _make_sample_primitive(why_useful="Line one valid.\n\u200b\nLine three valid."),
+        ):
+            c, r = _run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(bad))
+            self.assertEqual(c, 2, r)
+            self.assertEqual(r["violations"][0]["code"], "FORBIDDEN_INVISIBLE_UNICODE")
+
+        # Zero-width split-token leak bypass blocked by BOTH append AND direct scan_leaks_text
+        split_home = "/" + "ho\u200bme/alice/secret.json"
+        split_blind = "blind\u200b" + "-" + "alley/secret.json"
+        self.assertEqual(fp.scan_leaks_text(split_home, location="t")[0]["code"], "LEAK_UNIX_HOME_PATH")
+        self.assertEqual(fp.scan_leaks_text(split_blind, location="t")[0]["code"], "LEAK_BLIND_VAULT_TOKEN")
+
+        c1, r1 = _run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(_make_sample_primitive(evidence_ref=split_home)))
+        self.assertEqual(c1, 2, r1)
+        c2, r2 = _run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(_make_sample_primitive(evidence_ref=split_blind)))
+        self.assertEqual(c2, 2, r2)
+
+        # Direct JSONL injection of Cf caught by validate
+        jpath = self.root / "primitives" / "domains" / "audit_hygiene.jsonl"
+        smuggled = _make_sample_primitive(evidence_ref=split_home)
+        smuggled.update({"id": "PRM-AUD-001", "domain": "audit_hygiene", "prev_sha256": "GENESIS"})
+        smuggled["record_sha256"] = fp.compute_record_sha256(smuggled)
+        jpath.write_text(fp.canonical_json_bytes(smuggled).decode("ascii") + "\n", encoding="utf-8")
+        cv, rv = _run_cli(["validate", "--root", str(self.root)])
+        self.assertEqual(cv, 2)
+        codes = {v["code"] for v in rv["violations"]}
+        self.assertIn("FORBIDDEN_INVISIBLE_UNICODE", codes)
+        self.assertIn("LEAK_UNIX_HOME_PATH", codes)
+
+    def test_mod1_reject_non_canonical_jsonl_lines(self) -> None:
+        p = _make_sample_primitive(name="Canonical \u2014 Test Gate")
+        self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p))[0], 0)
+        jpath = self.root / "primitives" / "domains" / "audit_hygiene.jsonl"
+        rec = json.loads(jpath.read_text(encoding="utf-8").strip())
+
+        # (a) Leading/trailing spaces and pretty separators
+        jpath.write_text("  " + json.dumps(rec, sort_keys=True) + "  \n", encoding="utf-8")
+        c1, r1 = _run_cli(["validate", "--root", str(self.root)])
+        self.assertEqual(c1, 2)
+        self.assertIn("NON_CANONICAL_JSONL_LINE", {v["code"] for v in r1["violations"]})
+
+        # (b) Reversed key order
+        rev = {k: rec[k] for k in reversed(list(rec.keys()))}
+        jpath.write_text(json.dumps(rev, sort_keys=False, separators=(",", ":")) + "\n", encoding="utf-8")
+        c2, r2 = _run_cli(["validate", "--root", str(self.root)])
+        self.assertEqual(c2, 2)
+        self.assertIn("NON_CANONICAL_JSONL_LINE", {v["code"] for v in r2["violations"]})
+
+        # (c) Raw non-ASCII UTF-8 instead of canonical ASCII escape
+        jpath.write_text(json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n", encoding="utf-8")
+        c3, r3 = _run_cli(["validate", "--root", str(self.root)])
+        self.assertEqual(c3, 2)
+        self.assertIn("NON_CANONICAL_JSONL_LINE", {v["code"] for v in r3["violations"]})
+
+    def test_mod2_reject_hardlinks(self) -> None:
+        target = self.root / "primitives" / "domains" / "audit_hygiene.jsonl"
+        ext_link = Path(self._td.name) / "external_hardlink.jsonl"
+        os.link(target, ext_link)
+        try:
+            c, r = _run_cli(["validate", "--root", str(self.root)])
+            self.assertEqual(c, 2)
+            self.assertIn("HARDLINK_FORBIDDEN", {v["code"] for v in r["violations"]})
+        finally:
+            ext_link.unlink()
+
+        # Hardlinked --record-json input rejected
+        rec_file = Path(self._td.name) / "rec.json"
+        rec_file.write_text(json.dumps(_make_sample_primitive()), encoding="utf-8")
+        rec_hl = Path(self._td.name) / "rec_hl.json"
+        os.link(rec_file, rec_hl)
+        try:
+            c2, r2 = _run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", str(rec_file)])
+            self.assertEqual(c2, 2)
+            self.assertEqual(r2["violations"][0]["code"], "HARDLINK_FORBIDDEN")
+        finally:
+            rec_hl.unlink()
+
+    def test_mod3_reject_placeholders_whitespace_and_symlink_parents(self) -> None:
+        for tok in ("TBD", "TODO", "N/A", "NONE", "...", "ab"):
+            p = _make_sample_primitive(agent_hook=tok)
+            c, r = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(p))
+            self.assertEqual(c, 2, f"Placeholder {tok!r} accepted")
+            self.assertEqual(r["violations"][0]["code"], "PLACEHOLDER_VALUE_FORBIDDEN")
+
+        for padded in (
+            _make_sample_primitive(why_useful="Useful gate." + " " * 20),
+            _make_sample_primitive(why_useful="Line one valid. \nLine two valid."),
+            _make_sample_primitive(agent_hook="  python3 -B frm_primitives.py validate --root ."),
+            _make_sample_primitive(centaur_hook="Inspect exit code cleanly.  "),
+        ):
+            c, r = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(padded))
+            self.assertEqual(c, 2, r)
+            self.assertEqual(r["violations"][0]["code"], "WHITESPACE_PADDING_FORBIDDEN")
+
+        # Symlink parent on --record-json rejected
+        real_dir = Path(self._td.name) / "real_in"
+        real_dir.mkdir()
+        rec_path = real_dir / "rec.json"
+        rec_path.write_text(json.dumps(_make_sample_primitive()), encoding="utf-8")
+        sym_dir = Path(self._td.name) / "sym_in"
+        os.symlink(str(real_dir), str(sym_dir))
+        c_sym, r_sym = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", str(sym_dir / "rec.json")])
+        self.assertEqual(c_sym, 2)
+        self.assertEqual(r_sym["violations"][0]["code"], "SYMLINK_OR_DIR_ERROR")
+
+        # Symlink parent on export-topo-fragment --out rejected
+        c_out, r_out = _run_cli(["export-topo-fragment", "--root", str(self.root), "--out", str(sym_dir / "frag.json")])
+        self.assertEqual(c_out, 2)
+        self.assertEqual(r_out["violations"][0]["code"], "SYMLINK_OR_DIR_ERROR")
+
+        # Symlink --root rejected
+        sym_root = Path(self._td.name) / "sym_root"
+        os.symlink(str(self.root), str(sym_root))
+        c_sr, r_sr = _run_cli(["validate", "--root", str(sym_root)])
+        self.assertEqual(c_sr, 2)
+        self.assertEqual(r_sr["violations"][0]["code"], "SYMLINK_OR_DIR_ERROR")
+
+    def test_mod4_hardcoded_schema_ceilings_and_sprawl_on_all_commands(self) -> None:
+        # Weakening SCHEMA.json rejected fail-closed
+        spath = self.root / "primitives" / "SCHEMA.json"
+        orig_schema = spath.read_text(encoding="utf-8")
+        mutated = json.loads(orig_schema)
+        mutated["anti_sprawl"]["max_files_in_primitives_dir"] = 999
+        mutated["anti_sprawl"]["allowed_relative_paths"].append("domains/sprawl.txt")
+        spath.write_text(json.dumps(mutated, indent=2) + "\n", encoding="utf-8")
+        (self.root / "primitives" / "domains" / "sprawl.txt").write_text("x\n", encoding="utf-8")
+
+        c, r = _run_cli(["validate", "--root", str(self.root)])
+        self.assertEqual(c, 2)
+        self.assertEqual(r["violations"][0]["code"], "SCHEMA_CEILING_VIOLATION")
+
+        # Restore SCHEMA.json, leave sprawl.md, verify EVERY subcommand rejects sprawl
+        spath.write_text(orig_schema, encoding="utf-8")
+        (self.root / "primitives" / "domains" / "sprawl.txt").unlink()
+        sprawl_md = self.root / "primitives" / "domains" / "sprawl.md"
+        sprawl_md.write_text("# Sprawl\n", encoding="utf-8")
+
+        for cmd_args in (
+            ["validate", "--root", str(self.root)],
+            ["query", "--root", str(self.root)],
+            ["ngram-candidates", "--root", str(self.root), "--k", "2"],
+            ["render-index", "--root", str(self.root)],
+            ["export-topo-fragment", "--root", str(self.root), "--out", str(Path(self._td.name) / "out.json")],
+        ):
+            cc, rr = _run_cli(cmd_args)
+            self.assertEqual(cc, 2, f"Command {cmd_args} ignored sprawl: {rr}")
+            self.assertIn("PER_PRIMITIVE_MARKDOWN_FORBIDDEN", {v["code"] for v in rr["violations"]})
+        sprawl_md.unlink()
+
+    def test_min2_fail_closed_filters_timestamps_and_unknown_ngram_pid(self) -> None:
+        for bad_args, exp_code in (
+            (["query", "--root", str(self.root), "--in-type", "BOGUS_TYPE"], "UNKNOWN_IO_TYPE_TAG"),
+            (["query", "--root", str(self.root), "--out-type", "BOGUS_TYPE"], "UNKNOWN_IO_TYPE_TAG"),
+            (["query", "--root", str(self.root), "--anchor", "ANCHOR:FAKE:NOPE"], "UNKNOWN_TOPO_ANCHOR"),
+            (["ngram-candidates", "--root", str(self.root), "--k", "2", "--in-type", "BOGUS_TYPE"], "UNKNOWN_IO_TYPE_TAG"),
+            (["ngram-candidates", "--root", str(self.root), "--k", "2", "--limit", "-1"], "INVALID_LIMIT"),
+            (["export-topo-fragment", "--root", str(self.root), "--out", str(Path(self._td.name) / "f.json"), "--created-utc", "NOT-A-TIMESTAMP"], "INVALID_TIMESTAMP"),
+            (["export-topo-fragment", "--root", str(self.root), "--out", str(Path(self._td.name) / "f.json"), "--created-utc", "2026-02-30T00:00:00Z"], "INVALID_TIMESTAMP"),
+        ):
+            c, r = _run_cli(bad_args)
+            self.assertEqual(c, 2, f"Expected fail on {bad_args}: {r}")
+            self.assertEqual(r["violations"][0]["code"], exp_code)
+
+        # append-ngram with unknown primitive ID and omitted io_types reports UNKNOWN_PRIMITIVE_IN_NGRAM
+        bad_ng = {
+            "sequence": ["PRM-STAT-999", "PRM-LOG-999"],
+            "name": "Ghost Primitive Seam",
+            "why_useful": "Tests exact unknown primitive error code when io_types is omitted.",
+            "agent_hook": "python3 -B frm_primitives.py validate --root .",
+            "centaur_hook": "Verify unknown primitive IDs fail cleanly.",
+            "survival_status": "SURVIVED_VERIFIED",
+            "verification_receipt": "frm_tools_v03_release_20261214/SHA256SUMS.txt",
+            "topo_anchors": ["ANCHOR:FRM:STAGE2_BREAK"],
+        }
+        c_ng, r_ng = _run_cli(["append-ngram", "--root", str(self.root), "--record-json", "-"], stdin_text=json.dumps(bad_ng))
+        self.assertEqual(c_ng, 2)
+        self.assertEqual(r_ng["violations"][0]["code"], "UNKNOWN_PRIMITIVE_IN_NGRAM")
+
     def test_reject_why_useful_over_3_lines_or_over_280_chars(self) -> None:
-        bad_lines = _make_sample_primitive(why_useful="L1\nL2\nL3\nL4")
+        bad_lines = _make_sample_primitive(why_useful="Line1\nLine2\nLine3\nLine4")
         c1, r1 = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(bad_lines))
         self.assertEqual(c1, 2)
         self.assertEqual(r1["violations"][0]["code"], "WHY_USEFUL_LINES_EXCEEDED")
@@ -252,10 +488,10 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
             "sequence": ["PRM-TOPO-001", "PRM-LOG-001"],
             "name": "Mismatched Seam",
             "why_useful": "Should fail because topological_invariant_vector != parsed_typed_record.",
-            "agent_hook": "broken_chain",
-            "centaur_hook": "Should never pass.",
+            "agent_hook": "broken_chain_command",
+            "centaur_hook": "Should never pass review.",
             "survival_status": "SURVIVED_VERIFIED",
-            "verification_receipt": "synthetic_test",
+            "verification_receipt": "synthetic_seam_test_receipt",
             "topo_anchors": ["ANCHOR:FRM:STAGE2_BREAK"],
         }
         c, r = _run_cli(["append-ngram", "--root", str(self.root), "--record-json", "-"], stdin_text=json.dumps(bad_ng))
@@ -295,7 +531,6 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
         self.assertEqual(r3["violations"][0]["code"], "LEAK_BLIND_DIR_REF")
 
     def test_reject_anti_sprawl_per_primitive_md_and_symlinks(self) -> None:
-        # Per-primitive markdown forbidden
         sprawl_md = self.root / "primitives" / "PRM-STAT-001.md"
         sprawl_md.write_text("# Sprawl\n", encoding="utf-8")
         c1, r1 = _run_cli(["validate", "--root", str(self.root)])
@@ -303,7 +538,6 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
         self.assertIn("PER_PRIMITIVE_MARKDOWN_FORBIDDEN", {v["code"] for v in r1["violations"]})
         sprawl_md.unlink()
 
-        # Extra files pushing count > 12 rejected
         f1 = self.root / "primitives" / "extra1.txt"
         f2 = self.root / "primitives" / "extra2.txt"
         f1.write_text("x\n", encoding="utf-8")
@@ -316,7 +550,6 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
         f1.unlink()
         f2.unlink()
 
-        # Symlink forbidden
         sym = self.root / "primitives" / "sneaky_link"
         os.symlink(str(self.root / "README.md"), str(sym))
         c3, r3 = _run_cli(["validate", "--root", str(self.root)])
@@ -325,25 +558,21 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
         sym.unlink()
 
     def test_reject_strict_json_attacks_and_duplicates(self) -> None:
-        # Duplicate JSON key
         dup_json = '{"name":"A","name":"B"}'
         c1, r1 = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=dup_json)
         self.assertEqual(c1, 2)
         self.assertEqual(r1["violations"][0]["code"], "DUPLICATE_JSON_KEY")
 
-        # Depth > 64 bomb
         bomb = '{"a":' * 70 + '1' + '}' * 70
         c2, r2 = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=bomb)
         self.assertEqual(c2, 2)
         self.assertEqual(r2["violations"][0]["code"], "JSON_DEPTH_EXCEEDED")
 
-        # NaN constant
         nan_json = '{"name": NaN}'
         c3, r3 = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=nan_json)
         self.assertEqual(c3, 2)
         self.assertEqual(r3["violations"][0]["code"], "NON_FINITE_JSON")
 
-        # Duplicate primitive name across domains
         p = _make_sample_primitive(name="Unique Canonical Gate")
         self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(p))[0], 0)
         c4, r4 = _run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p))
