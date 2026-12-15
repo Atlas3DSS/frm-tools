@@ -296,6 +296,134 @@ class TestFrmPrimitivesAdversarial(unittest.TestCase):
         self.assertIn("FORBIDDEN_INVISIBLE_UNICODE", codes)
         self.assertIn("LEAK_UNIX_HOME_PATH", codes)
 
+    def test_crit_r1_reject_variation_selectors_combining_fillers_nfkc(self) -> None:
+        # Variation selector (U+FE0F, U+E0100), CGJ (U+034F), combining mark (U+0301),
+        # Hangul/Braille invisible fillers (U+115F, U+1160, U+3164, U+FFA0, U+2800), non-ASCII Zs (U+00A0, U+3000)
+        for ch in ("\ufe0f", "\U000e0100", "\u034f", "\u0301", "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800", "\u00a0", "\u3000"):
+            split_home = "/" + "ho" + ch + "me/alice/secret.json"
+            split_blind = "blind" + ch + "-" + "alley/secret.json"
+            p = _make_sample_primitive(
+                evidence_ref=split_home,
+                why_useful=f"Visible line one.\n{ch}\nVisible line three.",
+            )
+            c, r = _run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p))
+            self.assertEqual(c, 2, f"Char U+{ord(ch):04X} bypassed append: {r}")
+            self.assertEqual(r["violations"][0]["code"], "FORBIDDEN_INVISIBLE_UNICODE")
+            # Direct scan_leaks_text catches non-space invisible splits too
+            if ch not in ("\u00a0", "\u3000"):
+                self.assertEqual(fp.scan_leaks_text(split_home, location="t")[0]["code"], "LEAK_UNIX_HOME_PATH")
+                self.assertEqual(fp.scan_leaks_text(split_blind, location="t")[0]["code"], "LEAK_BLIND_VAULT_TOKEN")
+
+        # Fullwidth NFKC homoglyph leak blocked on BOTH append AND scan_leaks_text
+        fw_home = "\uff0f\uff48\uff4f\uff4d\uff45\uff0falice/secret.json"
+        self.assertEqual(fp.scan_leaks_text(fw_home, location="t")[0]["code"], "LEAK_UNIX_HOME_PATH")
+        c_fw, r_fw = _run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(_make_sample_primitive(evidence_ref=fw_home)))
+        self.assertEqual(c_fw, 2, r_fw)
+        self.assertEqual(r_fw["violations"][0]["code"], "FORBIDDEN_COMPATIBILITY_UNICODE")
+
+        # N-gram with variation selector / CGJ rejected fail-closed
+        p1 = _make_sample_primitive(name="Base Gate A", in_type="raw_artifact_tree", out_type="hygiene_verified_bundle")
+        p2 = _make_sample_primitive(name="Base Gate B", in_type="hygiene_verified_bundle", out_type="sealed_publish_receipt")
+        self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p1))[0], 0)
+        self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p2))[0], 0)
+        bad_ng = {
+            "sequence": ["PRM-AUD-001", "PRM-AUD-002"],
+            "name": "Sneaky Seam",
+            "why_useful": "Line one.\n\u034f\nLine three.",
+            "agent_hook": "python3 -B frm_primitives.py validate --root .",
+            "centaur_hook": "Verify clean seam.",
+            "survival_status": "SURVIVED_VERIFIED",
+            "verification_receipt": "results/" + "blind\ufe0f_holdout/secret.json",
+            "topo_anchors": ["ANCHOR:FRM:STAGE2_BREAK"],
+        }
+        c_ng, r_ng = _run_cli(["append-ngram", "--root", str(self.root), "--record-json", "-"], stdin_text=json.dumps(bad_ng))
+        self.assertEqual(c_ng, 2, r_ng)
+        self.assertEqual(r_ng["violations"][0]["code"], "FORBIDDEN_INVISIBLE_UNICODE")
+
+    def test_crit_r2_reject_escaped_leaks_in_schema_json(self) -> None:
+        spath = self.root / "primitives" / "SCHEMA.json"
+        raw = spath.read_text(encoding="utf-8")
+        # Inject RFC 8259 \uXXXX-escaped home path + blind token into SCHEMA.json
+        esc_payload = "/\\u0068ome/alice/secret blind\\u002dalley"
+        mutated_raw = raw.replace("Exact McNemar", esc_payload)
+        self.assertNotEqual(mutated_raw, raw)
+        spath.write_text(mutated_raw, encoding="utf-8")
+
+        c, r = _run_cli(["validate", "--root", str(self.root)])
+        self.assertEqual(c, 2, r)
+        self.assertIn(r["violations"][0]["code"], ("LEAK_UNIX_HOME_PATH", "LEAK_BLIND_VAULT_TOKEN"))
+
+        c_exp, r_exp = _run_cli(["export-topo-fragment", "--root", str(self.root), "--out", str(Path(self._td.name) / "frag.json")])
+        self.assertEqual(c_exp, 2, r_exp)
+
+    def test_mod_r1_fail_closed_on_unhashable_json_values(self) -> None:
+        # Unhashable list/dict in first_seen_phase must exit 2 with JSON (never uncaught TypeError)
+        for bad_fsp in (["unhashable"], {"k": "v"}):
+            p = _make_sample_primitive()
+            p["first_seen_phase"] = bad_fsp
+            c, r = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(p))
+            self.assertEqual(c, 2, r)
+            self.assertEqual(r["violations"][0]["code"], "INVALID_FIRST_SEEN_PHASE")
+
+        # Direct JSONL injection of unhashable first_seen_phase caught cleanly by validate
+        jpath = self.root / "primitives" / "domains" / "logic_reasoning.jsonl"
+        smuggled = _make_sample_primitive()
+        smuggled.update({"id": "PRM-LOG-001", "domain": "logic_reasoning", "first_seen_phase": ["list"], "prev_sha256": "GENESIS"})
+        smuggled["record_sha256"] = fp.compute_record_sha256(smuggled)
+        jpath.write_text(fp.canonical_json_bytes(smuggled).decode("ascii") + "\n", encoding="utf-8")
+        cv, rv = _run_cli(["validate", "--root", str(self.root)])
+        self.assertEqual(cv, 2, rv)
+        self.assertIn("INVALID_FIRST_SEEN_PHASE", {v["code"] for v in rv["violations"]})
+        jpath.write_text("", encoding="utf-8")
+
+        # Unhashable elements inside SCHEMA.json arrays must exit 2 JSON (never TypeError)
+        spath = self.root / "primitives" / "SCHEMA.json"
+        orig = spath.read_text(encoding="utf-8")
+        for key_path in (
+            ("anti_sprawl", "allowed_relative_paths"),
+            ("primitive_required_keys",),
+            ("ngram_required_keys",),
+        ):
+            mut = json.loads(orig)
+            if len(key_path) == 2:
+                mut[key_path[0]][key_path[1]][0] = ["unhashable"]
+            else:
+                mut[key_path[0]][0] = {"unhashable": 1}
+            spath.write_text(json.dumps(mut, indent=2) + "\n", encoding="utf-8")
+            cs, rs = _run_cli(["validate", "--root", str(self.root)])
+            self.assertEqual(cs, 2, f"Failed for {key_path}: {rs}")
+            self.assertEqual(rs["violations"][0]["code"], "SCHEMA_CEILING_VIOLATION")
+        spath.write_text(orig, encoding="utf-8")
+
+    def test_min_r1_non_utf8_stdin_readonly_output_and_placeholder_prefixes(self) -> None:
+        # Non-UTF-8 raw bytes on stdin -> fail-closed exit 2 JSON INVALID_UTF8
+        proc = subprocess.run(
+            [sys.executable, "-B", "-W", "error", str(CLI_PATH), "append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"],
+            input=b"\xff\xfe{}",
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        rep = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(rep["violations"][0]["code"], "INVALID_UTF8")
+
+        # Read-only 0555 output directory -> fail-closed exit 2 JSON FILE_WRITE_ERROR
+        ro_dir = Path(self._td.name) / "ro_out"
+        ro_dir.mkdir()
+        os.chmod(ro_dir, 0o555)
+        try:
+            c_ro, r_ro = _run_cli(["export-topo-fragment", "--root", str(self.root), "--out", str(ro_dir / "frag.json")])
+            self.assertEqual(c_ro, 2, r_ro)
+            self.assertEqual(r_ro["violations"][0]["code"], "FILE_WRITE_ERROR")
+        finally:
+            os.chmod(ro_dir, 0o775)
+
+        # Residual placeholder prefixes rejected
+        for phrase in ("N/A - pending", "WIP: draft", "none yet", "null value", "TODO check later", "TBD fill in"):
+            p = _make_sample_primitive(agent_hook=phrase)
+            c_p, r_p = _run_cli(["append", "--root", str(self.root), "--domain", "logic_reasoning", "--record-json", "-"], stdin_text=json.dumps(p))
+            self.assertEqual(c_p, 2, f"Placeholder phrase {phrase!r} accepted")
+            self.assertEqual(r_p["violations"][0]["code"], "PLACEHOLDER_VALUE_FORBIDDEN")
+
     def test_mod1_reject_non_canonical_jsonl_lines(self) -> None:
         p = _make_sample_primitive(name="Canonical \u2014 Test Gate")
         self.assertEqual(_run_cli(["append", "--root", str(self.root), "--domain", "audit_hygiene", "--record-json", "-"], stdin_text=json.dumps(p))[0], 0)

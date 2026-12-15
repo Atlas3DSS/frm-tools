@@ -39,9 +39,23 @@ INDEX_MAX_WORDS = 400
 HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 ISO_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 
-# Non-LF line breaks and invisible/control Unicode categories rejected fail-closed.
+# Non-LF line breaks, combining/invisible Unicode categories, and blank fillers rejected fail-closed.
 _FORBIDDEN_LINEBREAKS = frozenset("\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
-_FORBIDDEN_UNI_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))
+_FORBIDDEN_UNI_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Mn", "Mc", "Me"))
+_FORBIDDEN_INVISIBLE_FILLERS = frozenset({
+    0x115F,  # Hangul Choseong Filler
+    0x1160,  # Hangul Jungseong Filler
+    0x17B4,  # Khmer Vowel Inherent Aq
+    0x17B5,  # Khmer Vowel Inherent Aa
+    0x180B,  # Mongolian Free Variation Selector One
+    0x180C,  # Mongolian Free Variation Selector Two
+    0x180D,  # Mongolian Free Variation Selector Three
+    0x180E,  # Mongolian Vowel Separator
+    0x180F,  # Mongolian Free Variation Selector Four
+    0x2800,  # Braille Pattern Blank
+    0x3164,  # Hangul Filler
+    0xFFA0,  # Halfwidth Hangul Filler
+})
 
 # Placeholders forbidden in hooks and evidence/verification receipts.
 _PLACEHOLDER_TOKENS = frozenset({
@@ -62,7 +76,10 @@ _PLACEHOLDER_TOKENS = frozenset({
     "empty",
     "pass",
 })
-_PLACEHOLDER_PREFIX_RE = re.compile(r"^(?:tbd|todo|fixme|placeholder)(?:\b|:)", re.IGNORECASE)
+_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"^(?:tbd|todo|fixme|placeholder|wip|n/a|none|null|pending|unknown|stub|empty)(?:$|[\s:;,\-./()\[\]])",
+    re.IGNORECASE,
+)
 
 # Constructed dynamically so leak patterns never embed literal restricted paths.
 _LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -327,7 +344,7 @@ def compute_record_sha256(record: Mapping[str, Any]) -> str:
 
 
 def _check_clean_unicode(val: str, *, allow_lf: bool, location: str) -> list[dict[str, str]]:
-    """Reject C0/C1 controls, non-LF linebreaks, BiDi/Cf invisibles, surrogates, unassigned."""
+    """Reject C0/C1 controls, non-LF linebreaks, BiDi/Cf/Mn/Mc/Me invisibles, fillers, non-ASCII spaces, NFKC homoglyphs."""
     for ch in val:
         if ch == "\n" and allow_lf:
             continue
@@ -339,11 +356,11 @@ def _check_clean_unicode(val: str, *, allow_lf: bool, location: str) -> list[dic
                 "location": location,
                 "message": f"Forbidden line-break or control character U+{code:04X}.",
             }]
-        if cat == "Cf":
+        if cat in ("Cf", "Mn", "Mc", "Me") or code in _FORBIDDEN_INVISIBLE_FILLERS or (cat == "Zs" and ch != " "):
             return [{
                 "code": "FORBIDDEN_INVISIBLE_UNICODE",
                 "location": location,
-                "message": f"Forbidden invisible/format/BiDi Unicode character U+{code:04X}.",
+                "message": f"Forbidden invisible/combining/non-ASCII-space Unicode character U+{code:04X} ({cat}).",
             }]
         if code < 0x20 or 0x7F <= code <= 0x9F or cat in _FORBIDDEN_UNI_CATEGORIES:
             return [{
@@ -351,6 +368,12 @@ def _check_clean_unicode(val: str, *, allow_lf: bool, location: str) -> list[dic
                 "location": location,
                 "message": f"Forbidden control/unassigned Unicode character U+{code:04X} ({cat}).",
             }]
+    if unicodedata.normalize("NFKC", val) != val:
+        return [{
+            "code": "FORBIDDEN_COMPATIBILITY_UNICODE",
+            "location": location,
+            "message": "Non-NFKC compatibility or fullwidth Unicode homoglyphs are forbidden.",
+        }]
     return []
 
 
@@ -372,14 +395,14 @@ def _check_clean_unicode_obj(obj: Any, *, allow_lf_keys: frozenset[str], locatio
 
 
 def _strip_invisible_for_leak_scan(text: str) -> str:
-    """Defense-in-depth strip of format/control chars before leak regex matching."""
+    """Defense-in-depth strip of format, combining, control, and blank-filler chars before leak matching."""
     out: list[str] = []
     for ch in text:
         if ch == "\n":
             out.append(ch)
             continue
         cat = unicodedata.category(ch)
-        if cat in ("Cf", "Zl", "Zp", "Cc"):
+        if cat in ("Cf", "Zl", "Zp", "Cc", "Mn", "Mc", "Me") or ord(ch) in _FORBIDDEN_INVISIBLE_FILLERS:
             continue
         out.append(ch)
     return "".join(out)
@@ -388,9 +411,12 @@ def _strip_invisible_for_leak_scan(text: str) -> str:
 def scan_leaks_text(text: str, *, location: str) -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
     seen_codes: set[str] = set()
-    normalized = _strip_invisible_for_leak_scan(text)
+    stripped = _strip_invisible_for_leak_scan(text)
+    nfkc_raw = unicodedata.normalize("NFKC", text)
+    nfkc_stripped = _strip_invisible_for_leak_scan(unicodedata.normalize("NFKC", stripped))
+    views = (text, stripped, nfkc_raw, nfkc_stripped)
     for code, pat in _LEAK_RULES:
-        if pat.search(text) or pat.search(normalized):
+        if any(pat.search(v) for v in views):
             if code not in seen_codes:
                 seen_codes.add(code)
                 found.append({"code": f"LEAK_{code}", "location": location, "message": f"Forbidden pattern ({code}) detected."})
@@ -523,8 +549,8 @@ def _prepare_safe_output_path(path: Path, *, location: str) -> None:
     dir_fd, missing = _walk_open_dir_nofollow(parent, location=location, allow_missing_tail=True)
     assert dir_fd is not None
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = dir_fd
     try:
-        cur_fd = dir_fd
         for comp in missing:
             os.mkdir(comp, 0o775, dir_fd=cur_fd)
             nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
@@ -541,6 +567,10 @@ def _prepare_safe_output_path(path: Path, *, location: str) -> None:
                 raise PrimitivesError("NON_REGULAR_FILE", f"Output target is not a regular file: {location}", location)
             if st.st_nlink != 1:
                 raise PrimitivesError("HARDLINK_FORBIDDEN", f"Output target is hardlinked (st_nlink={st.st_nlink}): {location}", location)
+    except PrimitivesError:
+        raise
+    except OSError as exc:
+        raise PrimitivesError("FILE_WRITE_ERROR", f"Failed preparing output path {location}: {exc}", location) from exc
     finally:
         try:
             os.close(cur_fd)
@@ -550,7 +580,10 @@ def _prepare_safe_output_path(path: Path, *, location: str) -> None:
 
 def _atomic_write_text(path: Path, text: str) -> None:
     _prepare_safe_output_path(path, location=path.name)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    except OSError as exc:
+        raise PrimitivesError("FILE_WRITE_ERROR", f"Failed creating temporary file for {path.name}: {exc}", path.name) from exc
     try:
         os.chmod(fd, 0o664)
         data = text.encode("utf-8")
@@ -559,6 +592,13 @@ def _atomic_write_text(path: Path, text: str) -> None:
         while written < len(data):
             written += os.write(fd, view[written:])
         os.fsync(fd)
+    except OSError as exc:
+        os.close(fd)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise PrimitivesError("FILE_WRITE_ERROR", f"Failed writing temporary file for {path.name}: {exc}", path.name) from exc
     except BaseException:
         os.close(fd)
         try:
@@ -567,7 +607,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
             pass
         raise
     os.close(fd)
-    os.replace(tmp_name, path)
+    try:
+        os.replace(tmp_name, path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise PrimitivesError("FILE_WRITE_ERROR", f"Failed replacing {path.name}: {exc}", path.name) from exc
     try:
         dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
         try:
@@ -617,6 +664,9 @@ def load_schema(root: Path) -> dict[str, Any]:
     uni_viols = _check_clean_unicode_obj(data, allow_lf_keys=frozenset(), location="primitives/SCHEMA.json")
     if uni_viols:
         raise PrimitivesError(uni_viols[0]["code"], uni_viols[0]["message"], uni_viols[0]["location"])
+    dec_leaks = scan_leaks_obj(data, location="primitives/SCHEMA.json")
+    if dec_leaks:
+        raise PrimitivesError(dec_leaks[0]["code"], dec_leaks[0]["message"], dec_leaks[0]["location"])
     if data.get("certifies_zero_unknowns") is not False:
         raise PrimitivesError("SCHEMA_EPISTEMIC_ERROR", "SCHEMA.json must declare certifies_zero_unknowns=false.", "primitives/SCHEMA.json")
 
@@ -633,7 +683,12 @@ def load_schema(root: Path) -> dict[str, Any]:
     if anti.get("forbid_per_primitive_markdown") is not True:
         raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "forbid_per_primitive_markdown must be true.", "primitives/SCHEMA.json")
     allowed_paths = anti.get("allowed_relative_paths")
-    if not isinstance(allowed_paths, list) or len(allowed_paths) != len(CANONICAL_ALLOWED_PATHS) or set(allowed_paths) != CANONICAL_ALLOWED_PATHS:
+    if (
+        not isinstance(allowed_paths, list)
+        or not all(isinstance(x, str) for x in allowed_paths)
+        or len(allowed_paths) != len(CANONICAL_ALLOWED_PATHS)
+        or set(allowed_paths) != CANONICAL_ALLOWED_PATHS
+    ):
         raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "allowed_relative_paths must equal the exact 11 canonical paths.", "primitives/SCHEMA.json")
 
     domains = data.get("domains")
@@ -663,9 +718,9 @@ def load_schema(root: Path) -> dict[str, Any]:
 
     pk = data.get("primitive_required_keys")
     nk = data.get("ngram_required_keys")
-    if not isinstance(pk, list) or set(pk) != HARD_PRIMITIVE_KEYS or len(pk) != len(HARD_PRIMITIVE_KEYS):
+    if not isinstance(pk, list) or not all(isinstance(x, str) for x in pk) or set(pk) != HARD_PRIMITIVE_KEYS or len(pk) != len(HARD_PRIMITIVE_KEYS):
         raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "primitive_required_keys modified in SCHEMA.json.", "primitives/SCHEMA.json")
-    if not isinstance(nk, list) or set(nk) != HARD_NGRAM_KEYS or len(nk) != len(HARD_NGRAM_KEYS):
+    if not isinstance(nk, list) or not all(isinstance(x, str) for x in nk) or set(nk) != HARD_NGRAM_KEYS or len(nk) != len(HARD_NGRAM_KEYS):
         raise PrimitivesError("SCHEMA_CEILING_VIOLATION", "ngram_required_keys modified in SCHEMA.json.", "primitives/SCHEMA.json")
 
     return data
@@ -900,8 +955,9 @@ def validate_primitive_record(
 
     if rec.get("survival_status") != "SURVIVED_VERIFIED":
         viols.append({"code": "INVALID_SURVIVAL_STATUS", "location": location, "message": f"survival_status must be SURVIVED_VERIFIED, got {rec.get('survival_status')!r}."})
-    if rec.get("first_seen_phase") not in set(schema["allowed_first_seen_phases"]):
-        viols.append({"code": "INVALID_FIRST_SEEN_PHASE", "location": location, "message": f"Unknown first_seen_phase {rec.get('first_seen_phase')!r}."})
+    fsp = rec.get("first_seen_phase")
+    if not isinstance(fsp, str) or fsp not in set(schema["allowed_first_seen_phases"]):
+        viols.append({"code": "INVALID_FIRST_SEEN_PHASE", "location": location, "message": f"Unknown first_seen_phase {fsp!r}."})
     viols.extend(_validate_topo_anchors(
         rec.get("topo_anchors"),
         allowed=set(schema["canonical_cross_domain_anchors"]),
@@ -1314,7 +1370,14 @@ def validate_ratchet(root: Path) -> dict[str, Any]:
 
 def _read_record_input(spec: str) -> dict[str, Any]:
     if spec == "-":
-        raw = sys.stdin.read()
+        try:
+            raw_bytes = sys.stdin.buffer.read()
+        except OSError as exc:
+            raise PrimitivesError("STDIN_READ_ERROR", f"Failed reading stdin: {exc}", "<stdin>") from exc
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PrimitivesError("INVALID_UTF8", f"Invalid UTF-8 on stdin: {exc}", "<stdin>") from exc
         loc = "<stdin>"
     else:
         p = Path(spec)
