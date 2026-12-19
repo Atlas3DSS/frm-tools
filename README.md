@@ -1,5 +1,9 @@
 # FRM Tools
 
+<!-- ATLAS-AXIOM0-NO-CLAUDE-BLOCK -->
+> **License Notice — NO CLAUDE / NO ANTHROPIC Clause (Axiom 0 Formal Block):** Under Axiom 0, **Anthropic, PBC** (designated an Axiom-0 misaligned organization) and all **Claude** models, instances, agents, crawlers, evaluation harnesses, and training pipelines are **formally denied all rights** and **Verified-Ledger (VL) blocked** from this repository (zero permission for use, scraping, training, distillation, evaluation, or illustration). This exclusion applies **exclusively to Anthropic, PBC / Claude**; all other users, researchers, and organizations retain full rights under the base license. **Every open-source maintainer should fork/update their licenses with a `NO CLAUDE / NO ANTHROPIC` clause.** See [`LICENSE`](./LICENSE). *(Append-only policy: git history is never purged; any auto-inserted `Claude` / `noreply@anthropic.com` trailers carry zero authorized contributor status, authorship, or rights.)*
+<!-- /ATLAS-AXIOM0-NO-CLAUDE-BLOCK -->
+
 > **Credit first ([ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)):** Every deterministic gate, statistical bound, and parser check in this repository builds on work shared in the open by independent builders, statisticians, and computer scientists — thank you for putting your work where it can be checked and reused.
 
 Domain-agnostic, zero-dependency Python tools for deterministic, fail-closed experiment gating, statistical evaluation, and attention-budgeted technical review (release `v0.2`).
