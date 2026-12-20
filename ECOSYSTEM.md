@@ -1,0 +1,32 @@
+# FRM / FERM Spin-Out & UNLV Thesis Ecosystem
+
+All standalone FRM/FERM primitive repositories, experiment navigators, and UNLV thesis tracks below tie back to [`Atlas3DSS/frm-tools`](https://github.com/Atlas3DSS/frm-tools) for core review-budget verification (`frm_review_budget.py`), pre-launch host gating (`frm_experiment_gate.py`), statistical ratcheting (`frm_ratchet.py`), and hash-chained primitive accounting (`frm_primitives.py`).
+
+## Thesis Hub & Experiment Navigator
+
+| Repository | UNLV Track(s) | Method / Subtype | Role |
+|---|---|---|---|
+| [Atlas3DSS/unlv-masters-thesis](https://github.com/Atlas3DSS/unlv-masters-thesis) | Tracks `01`-`07` | FERM + FRM | Living interdisciplinary Master's thesis archive (`67+` SHA-pinned files, `6` LaTeX portfolios, minor math sub-thesis) |
+| [Atlas3DSS/frm-experiment-viewer](https://github.com/Atlas3DSS/frm-experiment-viewer) | Tracks `01`-`07` | `FRM-Navigation-Polytope` | Standalone localhost (`127.0.0.1`) Experiment 1-10 thesis card navigator and Minkowski-Weyl inverse-nogood synthesizer |
+| [Atlas3DSS/quotient-manifold-bridges](https://github.com/Atlas3DSS/quotient-manifold-bridges) | Track `07` | `FRM-Quotient-Inequalities` | Prose-stripped minor math sub-thesis, 5 classical verifiers, 9 attack vectors (`A1`-`A9`), and 13 pre-registered live-silicon vaults |
+
+## Atomic Live-Silicon Spin-Out Primitives
+
+| Repository | UNLV Track(s) | Method / Subtype | Core Verified Mechanism |
+|---|---|---|---|
+| [Atlas3DSS/meredith-entropy-spec-draft](https://github.com/Atlas3DSS/meredith-entropy-spec-draft) | Track `02` | `FRM-Lossless-Spec-Draft` | Zero-GPU `O(1)` disk Markov exhaust recycler (`1.24x`-`1.82x` bit-exact), online Shannon-entropy gate, and paired Target+Draft Fleas |
+| [Atlas3DSS/sliding-window-kv-radon-nikodym](https://github.com/Atlas3DSS/sliding-window-kv-radon-nikodym) | Tracks `02`, `07` | `FRM-Measure-KV-Eviction` | Exact causal `min(W, L-j)` (`-72.37%` skew, `-0.145` nats) and finite-`tau` exponential-decay (`-0.166` nats vs naive) KV scoring |
+| [Atlas3DSS/local-tangent-procrustes-hub](https://github.com/Atlas3DSS/local-tangent-procrustes-hub) | Track `07` | `FRM-Gauge-Transition` | `2.125 KB` (`k=64`) / `8.25 KB` (`k=128`) `O(k)` Procrustes `O(M)` hub collar (`97.1%`-`100.0%` retention) and cycle-holonomy auditor |
+| [Atlas3DSS/gutenbergs-slide-deck](https://github.com/Atlas3DSS/gutenbergs-slide-deck) | Track `01`, `07` | `FERM-Local-FlatMap` | 27-voice multi-prior flat maps, 6-model / 13-language Stone scaling law, and `36/36` Anti-Vulcan multi-architecture verification |
+| [Atlas3DSS/gutenbergs-manifold](https://github.com/Atlas3DSS/gutenbergs-manifold) | Track `02` | `FRM-Bijective-Tokenizer` | Lossless `H(Z\|X)=0` manifold-aware tokenizer and Blackwell CUDA-Graph `B=1` knee validation |
+| [Atlas3DSS/atlas-nogood-hypergraph](https://github.com/Atlas3DSS/atlas-nogood-hypergraph) | Track `06` | `FRM-Nogood-Percolation` | `669`-record nogood hypergraph percolation against `R=200` degree-matched rewired nulls |
+| [Atlas3DSS/atlas-sacred-wuu-kv-falsifier](https://github.com/Atlas3DSS/atlas-sacred-wuu-kv-falsifier) | Track `02`, `06` | `FRM-Geometry-Falsifier` | `92`-arm `D4`/`E8`/PVQ/Cube-Map KV geometry falsifier |
+| [Atlas3DSS/monkey-fleas](https://github.com/Atlas3DSS/monkey-fleas) | Track `02` | `FRM-Micromachine` | Plank-scale entropy gating, 32-bit rANS, and Q16.32 error-feedback heads |
+| [Atlas3DSS/enclosure-bullshit-tunnel](https://github.com/Atlas3DSS/enclosure-bullshit-tunnel) | Track `05`, `06` | `FERM-Enclosure-Audit` | DPI / flat-map collapse falsifier with Lean 4 proofs and escrow negative controls |
+| [Atlas3DSS/platos-toolkit](https://github.com/Atlas3DSS/platos-toolkit) | Track `01`, `02` | `FERM-Atomic-Workbench` | Patent-free acoustics, geometry, routing, and folklore workbench |
+| [Atlas3DSS/ferm-falsified-bundles](https://github.com/Atlas3DSS/ferm-falsified-bundles) | Track `06` | `FERM-Falsified-Archive` | Preserved falsified and partial research bundles |
+
+## Epistemic Boundary
+
+- Every spin-out repository runs standalone offline with its own `SHA256SUMS.txt` and unit tests.
+- `certifies_zero_unknowns: false`.

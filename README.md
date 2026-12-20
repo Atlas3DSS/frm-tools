@@ -40,6 +40,7 @@ sha256sum --strict -c SHA256SUMS.txt
 
 - [CENTAUR.md](CENTAUR.md): human-in-the-loop protocol.
 - [AGENT.md](AGENT.md): CLI subcommands, schemas, exit codes.
+- [ECOSYSTEM.md](ECOSYSTEM.md): linked FRM/FERM spin-outs ([frm-experiment-viewer](https://github.com/Atlas3DSS/frm-experiment-viewer), [quotient-manifold-bridges](https://github.com/Atlas3DSS/quotient-manifold-bridges), [unlv-masters-thesis](https://github.com/Atlas3DSS/unlv-masters-thesis)).
 - [INDEX.md](primitives/INDEX.md), [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md), [LICENSE](LICENSE), [SHA256SUMS.txt](SHA256SUMS.txt).
 
 ## What We Cannot Say
