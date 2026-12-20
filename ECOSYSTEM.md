@@ -26,6 +26,16 @@ All standalone FRM/FERM primitive repositories, experiment navigators, and UNLV 
 | [Atlas3DSS/platos-toolkit](https://github.com/Atlas3DSS/platos-toolkit) | Track `01`, `02` | `FERM-Atomic-Workbench` | Patent-free acoustics, geometry, routing, and folklore workbench |
 | [Atlas3DSS/ferm-falsified-bundles](https://github.com/Atlas3DSS/ferm-falsified-bundles) | Track `06` | `FERM-Falsified-Archive` | Preserved falsified and partial research bundles |
 
+## Four-Era Human Text Strata & Kaleidoscope Sparse Prior
+
+| Repository | Era Span | UNLV Track(s) | Verified Role (`att-3aecfa91`) |
+|---|---|---|---|
+| [Atlas3DSS/human-text-strata](https://github.com/Atlas3DSS/human-text-strata) | `~3000 BCE-1925 CE` | Tracks `01`, `02`, `06`, `07` | Plain-English parent hub tying all 4 era repos (`970` passages, `7/11 PASS`, `4/4` models) |
+| [Atlas3DSS/era-01-cuneiform-bronze](https://github.com/Atlas3DSS/era-01-cuneiform-bronze) | `~3000-1000 BCE` | Track `01`, `07` | Left-tail physical lacuna horizon (`E1_G1 PASS`); cross-era `k=64` break (`27.64%`) |
+| [Atlas3DSS/era-02-axial-classical](https://github.com/Atlas3DSS/era-02-axial-classical) | `~1000 BCE-1 CE` | Track `01`, `07` | 6-witness *Odyssey* Kaleidoscope beats single witness `4/4` (`+6.4` to `+11.9 pp`, `E2_G2 PASS`) |
+| [Atlas3DSS/era-03-manuscript-codex](https://github.com/Atlas3DSS/era-03-manuscript-codex) | `~1-1450 CE` | Track `01`, `07` | *Douay 1582* closer to *Vulgate* than *KJV 1611* on `4/4` (`4B` `95.5%`); *Quran* `78.6%-92.9%` |
+| [Atlas3DSS/era-04-gutenberg-print-horizon](https://github.com/Atlas3DSS/era-04-gutenberg-print-horizon) | `1450-1925 CE` | Tracks `02`, `06`, `07` | Two-sided Gutenberg cone (`E4_G1 PASS`); matched-`N=36` Kaleidoscope `26.94%` vs `16.67%` (`1.62x`); INT4/INT3 dip-stick |
+
 ## Epistemic Boundary
 
 - Every spin-out repository runs standalone offline with its own `SHA256SUMS.txt` and unit tests.
