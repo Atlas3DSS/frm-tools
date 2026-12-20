@@ -6,7 +6,7 @@ All standalone FRM/FERM primitive repositories, experiment navigators, and UNLV 
 
 | Repository | UNLV Track(s) | Method / Subtype | Role |
 |---|---|---|---|
-| [Atlas3DSS/unlv-masters-thesis](https://github.com/Atlas3DSS/unlv-masters-thesis) | Tracks `01`-`07` | FERM + FRM | Living interdisciplinary Master's thesis archive (`67+` SHA-pinned files, `6` LaTeX portfolios, minor math sub-thesis) |
+| [Atlas3DSS/unlv-masters-thesis](https://github.com/Atlas3DSS/unlv-masters-thesis) | Tracks `01`-`07` | FERM + FRM | Living interdisciplinary Master's thesis archive (`70+` SHA-pinned files, `7` LaTeX documents including Track 01 Call-to-Action and minor math sub-thesis) |
 | [Atlas3DSS/frm-experiment-viewer](https://github.com/Atlas3DSS/frm-experiment-viewer) | Tracks `01`-`07` | `FRM-Navigation-Polytope` | Standalone localhost (`127.0.0.1`) Experiment 1-10 thesis card navigator and Minkowski-Weyl inverse-nogood synthesizer |
 | [Atlas3DSS/quotient-manifold-bridges](https://github.com/Atlas3DSS/quotient-manifold-bridges) | Track `07` | `FRM-Quotient-Inequalities` | Prose-stripped minor math sub-thesis, 5 classical verifiers, 9 attack vectors (`A1`-`A9`), and 13 pre-registered live-silicon vaults |
 
