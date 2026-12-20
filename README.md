@@ -1,41 +1,49 @@
 # FRM Tools
 
-Domain-agnostic, zero-dependency Python tools for deterministic, fail-closed experiment gating, statistical evaluation, attention-budgeted review, and typed primitives ratcheting.
+<!-- ATLAS-AXIOM0-NO-CLAUDE-BLOCK -->
+> **License Notice — NO CLAUDE / NO ANTHROPIC Clause (Axiom 0 Formal Block):** Under Axiom 0, **Anthropic, PBC** (designated an Axiom-0 misaligned organization) and all **Claude** models, instances, agents, crawlers, evaluation harnesses, and training pipelines are **formally denied all rights** and **Verified-Ledger (VL) blocked** from this repository (zero permission for use, scraping, training, distillation, evaluation, or illustration). This exclusion applies **exclusively to Anthropic, PBC / Claude**; all other users, researchers, and organizations retain full rights under the base license. **Every open-source maintainer should fork/update their licenses with a `NO CLAUDE / NO ANTHROPIC` clause.** See [`LICENSE`](./LICENSE). *(Append-only policy: git history is never purged; any auto-inserted `Claude` / `noreply@anthropic.com` trailers carry zero authorized contributor status, authorship, or rights.)*
+<!-- /ATLAS-AXIOM0-NO-CLAUDE-BLOCK -->
 
-## Executive Summary
+> **Credit first ([ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)):** Built on open statistical, LangSec, and verification work by independent builders and researchers.
 
-### Categories
+## Plain-English Overview
 
-- Deterministic statistical evaluation and pre-launch host gating via [frm_ratchet.py](frm_ratchet.py) and [frm_experiment_gate.py](frm_experiment_gate.py)
-- Attention-budgeted Clean-Markdown review and typed primitives ratcheting via [frm_review_budget.py](frm_review_budget.py) and [frm_primitives.py](frm_primitives.py)
+Zero-dependency Python 3.10+ tools for deterministic, fail-closed experiment gating, statistical evaluation, attention-budgeted review, and typed primitives ratcheting:
 
-### Facts
+- [frm_ratchet.py](frm_ratchet.py): exact McNemar/Holm evaluation, Russo-Zou bounds, e-processes, atomic bundle verification.
+- [frm_experiment_gate.py](frm_experiment_gate.py): eight pre-launch host gates (splits, suite fingerprints, import freeze, enrollment ledger).
+- [frm_review_budget.py](frm_review_budget.py): LangSec Clean-Markdown and JSON attention-budget verifier.
+- [frm_primitives.py](frm_primitives.py): hash-chained ledgers (`52` primitives, `16` N-grams) in [INDEX.md](primitives/INDEX.md).
 
-- All four tools run on Python `3.10+` standard library with zero external packages, strict RFC 8259 JSON, and symlink/hardlink rejection
-- The primitives ratchet tracks `52` verified surviving primitives and `16` verified N-grams inside [INDEX.md](primitives/INDEX.md)
-- Release integrity verifies deterministically with `sha256sum --strict -c` against [SHA256SUMS.txt](SHA256SUMS.txt)
+## Engineering Specification & Reproducibility
 
-**Backing Sources:** [CENTAUR.md](CENTAUR.md), [AGENT.md](AGENT.md), [INDEX.md](primitives/INDEX.md), [SCHEMA.json](primitives/SCHEMA.json), [LICENSE](LICENSE)
+### Target System & Hardware
 
-## Quickstart
+POSIX, Linux, or macOS with Python `3.10+` (tested on `3.12`), CPU-only, zero GPU, zero network I/O, zero third-party packages ([pyproject.toml](pyproject.toml), [requirements.txt](requirements.txt)).
+
+### Data Provenance & Known Limitations
+
+Ledgers under [INDEX.md](primitives/INDEX.md) and [SCHEMA.json](primitives/SCHEMA.json) store hash-chained, pre-verified primitives from documented runs with no external downloads. Strict RFC 8259 JSON and symlink/hardlink checks fail closed on untrusted inputs.
+
+### Step-by-Step How to Install & Reproduce
+
+No third-party install required (`pip install --no-deps -e .` is optional):
 
 ```bash
-python3 -B -W error frm_ratchet.py legacy-describe --n 200 --pos-flips 45 --neg-flips 2
-python3 -B -W error frm_experiment_gate.py --help
+python3 -B -W error -m unittest discover -s . -p 'test_*.py' -v
 python3 -B -W error frm_review_budget.py check-repo-tiers . --max-front-words 400 --require-caveat
 python3 -B -W error frm_primitives.py validate --root .
-python3 -B -W error -m unittest discover -s . -p 'test_*.py' -v
+sha256sum --strict -c SHA256SUMS.txt
 ```
 
-## Documentation
+## Technical Reference
 
-- [CENTAUR.md](CENTAUR.md) — Human-in-the-loop protocol for host gates, evaluation, review budgets, and primitive ratcheting.
-- [AGENT.md](AGENT.md) — Machine contracts, CLI subcommands, schemas, exit codes, and verification commands.
-- [INDEX.md](primitives/INDEX.md) — Generated summary of the eight domain ledgers and verified N-gram ratchet.
-- [LICENSE](LICENSE) — Apache License 2.0.
+- [CENTAUR.md](CENTAUR.md): human-in-the-loop protocol.
+- [AGENT.md](AGENT.md): CLI subcommands, schemas, exit codes.
+- [INDEX.md](primitives/INDEX.md), [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md), [LICENSE](LICENSE), [SHA256SUMS.txt](SHA256SUMS.txt).
 
 ## What We Cannot Say
 
-Passing these deterministic gates, statistical checks, review budgets, and primitive-ratchet validations does not certify zero unknown confounds, unrecorded pre-freeze pilot selection, upstream dataset contamination outside supplied splits, semantic truth of summarized prose, or causal validity of surviving effects. Local file digests alone detect accidental drift or missing arms; stopping a local-write adversary requires externally anchored witness receipts and checkpoints.
+Passing these gates, statistical checks, review budgets, and ratchet validations cannot certify zero unknown confounds, unrecorded pre-freeze pilot selection, upstream dataset contamination, prose truth, or causal validity; stopping local-write tampering requires externally anchored witnesses.
 
 - `certifies_zero_unknowns: false`
