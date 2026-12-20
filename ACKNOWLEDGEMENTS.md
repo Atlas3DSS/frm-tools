@@ -6,11 +6,11 @@ This repository builds directly on mathematical bounds, statistical procedures, 
 
 ## Independent Builders, Solo Researchers & Open-Source Contributors
 
-- **Lyra-326M (Base & Instruct) — `luka0x12`** — independent from-scratch 326M custom Transformer pair (`Apache-2.0` code at https://github.com/luka0x12/Lyra; `CC-BY-NC-4.0` weights on Hugging Face) built outside major-lab model families, serving as an independent out-of-distribution falsification testbed for this harness.
-- **`mw00` — Project Maya** (`MIT`, https://github.com/mw00/project-maya) — measurement-hygiene patterns including strict `allow_nan=False` JSON serialization (implemented across all three modules in this repository) and broader evaluation discipline.
-- **Junhan Sun (`DavidSunok`) — `CLEAR-LeWM`** (`MIT`, https://github.com/DavidSunok/CLEAR-LeWM) — frozen-manifest evaluator hygiene, paired random controls, and auditable evaluator defect repair.
-- **Divyansh Agrawal (`divagr18`) — Qwenputer** (`MIT`, https://github.com/divagr18/qwenputer) — exact deterministic computation inside weights, inspiring our separation of deterministic verification from stochastic language generation.
-- **Language-Theoretic Security (LangSec) Pioneers** — Len Sassaman, Meredith L. Patterson, Sergey Bratus, and Michael E. Locasto, whose parser-differential and recognizer-first principles directly shaped `frm_review_budget.py`.
+- **Lyra-326M (Base & Instruct), `luka0x12`:** independent from-scratch 326M custom Transformer pair (`Apache-2.0` code at https://github.com/luka0x12/Lyra; `CC-BY-NC-4.0` weights on Hugging Face) built outside major-lab model families, serving as an independent out-of-distribution falsification testbed for this harness.
+- **`mw00`, Project Maya** (`MIT`, https://github.com/mw00/project-maya): measurement-hygiene patterns including strict `allow_nan=False` JSON serialization (implemented across all four modules in this repository) and broader evaluation discipline.
+- **Junhan Sun (`DavidSunok`), `CLEAR-LeWM`** (`MIT`, https://github.com/DavidSunok/CLEAR-LeWM): frozen-manifest evaluator hygiene, paired random controls, and auditable evaluator defect repair.
+- **Divyansh Agrawal (`divagr18`), Qwenputer** (`MIT`, https://github.com/divagr18/qwenputer): exact deterministic computation inside weights, inspiring our separation of deterministic verification from stochastic language generation.
+- **Language-Theoretic Security (LangSec) Pioneers:** Len Sassaman, Meredith L. Patterson, Sergey Bratus, and Michael E. Locasto, whose parser-differential and recognizer-first principles directly shaped `frm_review_budget.py`.
 
 ---
 
@@ -25,6 +25,6 @@ This repository builds directly on mathematical bounds, statistical procedures, 
 
 ## Core Open Infrastructure & Verification Standards
 
-- **Python Software Foundation & CPython Contributors** (https://www.python.org/) — zero-dependency standard library (`fractions`, `decimal`, `hashlib`, `ast`, `unicodedata`, `unittest`) enabling reproducible execution without third-party package drift.
-- **Safety-Critical IV&V & Cleanroom Lineage** — IEEE 1012 / NASA Independent Verification & Validation (IV&V) practices and Harlan Mills' Cleanroom Software Engineering.
-- **CommonMark & Unicode Consortium** — specifications defining the Markdown and Unicode format/control hazards guarded against in `frm_review_budget.py` and `frm_experiment_gate.py`.
+- **Python Software Foundation & CPython Contributors** (https://www.python.org/): zero-dependency standard library (`fractions`, `decimal`, `hashlib`, `ast`, `unicodedata`, `unittest`) enabling reproducible execution without third-party package drift.
+- **Safety-Critical IV&V & Cleanroom Lineage:** IEEE 1012 / NASA Independent Verification & Validation (IV&V) practices and Harlan Mills' Cleanroom Software Engineering.
+- **CommonMark & Unicode Consortium:** specifications defining the Markdown and Unicode format/control hazards guarded against in `frm_review_budget.py` and `frm_experiment_gate.py`.

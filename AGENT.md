@@ -1,4 +1,4 @@
-# AGENT.md — Machine and Operator Contract (FRM Tools)
+# AGENT.md: Machine and Operator Contract (FRM Tools)
 
 Authoritative files in this repository:
 
@@ -7,7 +7,7 @@ Authoritative files in this repository:
 - [frm_review_budget.py](frm_review_budget.py) and [test_frm_review_budget.py](test_frm_review_budget.py)
 - [frm_primitives.py](frm_primitives.py) and [test_frm_primitives.py](test_frm_primitives.py)
 - [SCHEMA.json](primitives/SCHEMA.json), [INDEX.md](primitives/INDEX.md), and [composed_ngrams.jsonl](primitives/ngrams/composed_ngrams.jsonl)
-- [README.md](README.md), [CENTAUR.md](CENTAUR.md), [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md), [LICENSE](LICENSE), and [SHA256SUMS.txt](SHA256SUMS.txt)
+- [README.md](README.md), [CENTAUR.md](CENTAUR.md), [ECOSYSTEM.md](ECOSYSTEM.md), [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md), [LICENSE](LICENSE), and [SHA256SUMS.txt](SHA256SUMS.txt)
 
 ## Executive Summary
 
@@ -92,6 +92,8 @@ CLI subcommands:
 7. `export-topo-fragment --out FILE [--root DIR] [--created-utc ISO]`
 
 ## 6. Verification Commands
+
+Verified baseline (`b4d012c`, license `LicenseRef-Apache-2.0-WITH-MITNC-1.0` in [LICENSE](LICENSE)): `145` unit tests, `28` hashed files (`29` tracked total), `52` verified primitives, and `16` verified N-grams.
 
 ```bash
 python3 -B -W error frm_review_budget.py check-repo-tiers . --max-front-words 400 --require-caveat

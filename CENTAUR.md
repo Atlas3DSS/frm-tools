@@ -1,4 +1,4 @@
-# CENTAUR.md — Human-in-the-Loop Protocol for FRM Tools
+# CENTAUR.md: Human-in-the-Loop Protocol for FRM Tools
 
 This guide defines the operator workflow linking human review decisions with the four deterministic tools in `FRM Tools`.
 
@@ -64,6 +64,10 @@ Prevent documentation sprawl while compounding verified engineering mechanisms a
 ## 5. Escalation Rules
 
 Stop and escalate to a human reviewer whenever any tool exits non-zero, `trust_scope` downgrades from `externally_anchored` to `local_integrity_only`, `verify-freeze` reports any modified byte, `audit-ledger` flags an unclosed ticket, or `frm_primitives.py validate` flags a broken hash chain, type mismatch, or anti-sprawl violation.
+
+## 6. Opt-In Integration Hooks
+
+`FRM Tools` runs standalone offline with Python `3.10+` standard library only and imposes no external workflow. Operators integrating verified gates, review budgets, or typed primitives into broader Atlas stacks can optionally inspect [ECOSYSTEM.md](ECOSYSTEM.md), [Atlas3DSS/atlas-ingine](https://github.com/Atlas3DSS/atlas-ingine), [Atlas3DSS/atlas-verified-ledger](https://github.com/Atlas3DSS/atlas-verified-ledger), [Atlas3DSS/atlas-decision-966](https://github.com/Atlas3DSS/atlas-decision-966), and [Atlas3DSS/atlas-omni-wallet](https://github.com/Atlas3DSS/atlas-omni-wallet).
 
 ## What We Cannot Say
 
