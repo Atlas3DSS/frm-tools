@@ -119,6 +119,8 @@ def verify_projection_roundtrip(
     coords_projected: list[list[float]] | list[tuple[float, ...]],
     *,
     edges_reconstructed: list[tuple[int, int]] | list[list[int]] | None = None,
+    coords_flat: list[list[float]] | list[tuple[float, ...]] | None = None,
+    coords_reconstructed: list[list[float]] | list[tuple[float, ...]] | None = None,
     collapse_eps: float = 1e-6,
     max_phantom_edge_rate: float = 0.05,
     max_edge_loss_rate: float = 0.05,
@@ -164,6 +166,24 @@ def verify_projection_roundtrip(
     q_keys = [tuple(round(float(x), 4) for x in row) for row in coords_projected]
     col_info = quotient.collision_defect(q_keys, list(range(n)))
 
+    # 5. Optional relative L2 reconstruction metric (when flat & reconstructed coordinates are supplied)
+    rel_l2: float | None = None
+    if coords_flat is not None or coords_reconstructed is not None:
+        if coords_flat is None or coords_reconstructed is None:
+            raise ValueError("coords_flat and coords_reconstructed must both be provided together")
+        if len(coords_flat) != n or len(coords_reconstructed) != n:
+            raise ValueError("coords_flat and coords_reconstructed must match n_vertices")
+        num_sq = 0.0
+        den_sq = 0.0
+        for row_f, row_r in zip(coords_flat, coords_reconstructed):
+            if len(row_f) != len(row_r):
+                raise ValueError("coords_flat and coords_reconstructed row dimensions must match")
+            for xf, xr in zip(row_f, row_r):
+                df = float(xf) - float(xr)
+                num_sq += df * df
+                den_sq += float(xf) * float(xf)
+        rel_l2 = round(math.sqrt(num_sq) / max(math.sqrt(den_sq), 1e-12), 6)
+
     reasons: list[str] = []
     if collapsed_pairs > 0 or col_info["discordant_pairs"] > 0:
         reasons.append("KER_PI_VERTEX_COLLAPSE")
@@ -187,6 +207,7 @@ def verify_projection_roundtrip(
         "lost_edges": lost_edges,
         "phantom_edge_rate": phantom_rate,
         "edge_loss_rate": loss_rate,
+        "rel_l2": rel_l2,
         "belnap": b_code,
         "belnap_label": belnap.belnap_label(b_code),
         "verdict": "PASS_ROUNDTRIP" if passed else "REJECT_PROJECTION_ARTIFACT",

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from frm_tools.atomics.belnap import belnap_classify, belnap_label
+from frm_tools.atomics.graph_peel import peel_2core, refine_from_seeds
 from frm_tools.atomics.integrity import canonical_json_bytes, sha256_bytes
 from frm_tools.atomics.quotient import kernel_equivalence
 
@@ -17,6 +18,7 @@ _REPO_LINK_RE = re.compile(r"\[(Atlas3DSS/[A-Za-z0-9._-]+)\]\((https://github\.c
 
 ALL_LAYER0_ATOMICS: tuple[str, ...] = (
     "belnap",
+    "graph_peel",
     "holes",
     "integrity",
     "polytope",
@@ -31,6 +33,7 @@ _ATOMIC_CUES: dict[str, tuple[str, ...]] = {
     "integrity": ("sha", "archive", "hub", "thesis", "offline", "standalone", "bundle", "vault", "lean"),
     "statistics": ("mcnemar", "holm", "scaling", "pass", "kaleidoscope", "witness", "null", "percolation", "falsifier", "dip-stick"),
     "belnap": ("falsified", "archive", "audit", "falsifier", "thesis", "hub", "verifier", "control", "auditor"),
+    "graph_peel": ("graph", "hypergraph", "procrustes", "tangent", "manifold", "flat map", "flatmap", "kaleidoscope", "enclosure"),
     "quotient": ("quotient", "manifold", "tokenizer", "flat map", "flatmap", "strata", "era", "cuneiform", "axial", "codex", "gutenberg", "dpi", "enclosure"),
     "polytope": ("polytope", "minkowski", "weyl", "nogood", "hypergraph", "navigator"),
     "simplex": ("radon-nikodym", "kv", "eviction", "procrustes", "tangent", "gauge", "geometry", "d4", "e8", "pvq", "cube-map", "acoustics", "routing"),
@@ -45,6 +48,7 @@ _ATOMIC_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
 _FUNCTIONAL_MAP: dict[str, tuple[str, ...]] = {
     "polytope_filter": ("polytope",),
     "belnap_ledger": ("belnap", "holes"),
+    "flat_projection_gate": ("graph_peel", "quotient"),
     "sequential_test": ("wald", "statistics"),
     "review_budget": ("integrity",),
     "self_audit": ("belnap", "quotient", "integrity"),
@@ -161,6 +165,23 @@ def build_ripple_manifest(
             "belnap_label": belnap_label(bcode),
         })
 
+    # Additive graph_peel structural diagnostics over the repo <-> atomic bipartite graph (<1 ms)
+    node_idx: dict[str, int] = {}
+    bipartite_edges: list[tuple[int, int]] = []
+    for d in derivatives:
+        ri = node_idx.setdefault(d["repo"], len(node_idx))
+        for a in d["depends_on_atomics"]:
+            ai = node_idx.setdefault(f"ATOMIC:{a}", len(node_idx))
+            bipartite_edges.append((ri, ai))
+    rev_idx = {v: k for k, v in node_idx.items()}
+    seed_map = {
+        node_idx[k]: f"A{i}"
+        for i, k in enumerate(("ATOMIC:polytope", "ATOMIC:wald", "ATOMIC:quotient"))
+        if k in node_idx
+    }
+    peel_diag = peel_2core(bipartite_edges, n_vertices=len(node_idx))
+    ref_diag = refine_from_seeds(bipartite_edges, seeds=seed_map, rounds=3, n_vertices=len(node_idx))
+
     partition = kernel_equivalence(spawn_keys)
     manifest: dict[str, Any] = {
         "schema": "frm_ripple_manifest/v1",
@@ -170,6 +191,13 @@ def build_ripple_manifest(
         "total_derivatives": len(derivatives),
         "spawn_count": len(partition.get("SPAWN", ())),
         "early_cutoff_count": len(partition.get("CUTOFF", ())),
+        "structural_diagnostics": {
+            "peel_ratio": peel_diag["peel_ratio"],
+            "peel_worthwhile": peel_diag["peel_ratio"] >= 0.15,
+            "stall_ratio": ref_diag["stall_ratio"],
+            "mirror_twin_pairs": [[rev_idx[a], rev_idx[b]] for a, b in ref_diag["mirror_twin_pairs"]],
+            "largest_stalled_block": [rev_idx[x] for x in ref_diag["stalled_classes"][0]] if ref_diag["stalled_classes"] else [],
+        },
         "derivatives": derivatives,
         "certifies_zero_unknowns": False,
     }

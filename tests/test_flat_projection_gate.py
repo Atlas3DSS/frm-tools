@@ -30,9 +30,16 @@ class TestFlatProjectionGate(unittest.TestCase):
             ]
             for i in range(5)
         ]
-        res_4d = fpg.verify_projection_roundtrip(star_edges, pts_4d, reject_planar_crossings=True)
+        res_4d = fpg.verify_projection_roundtrip(
+            star_edges,
+            pts_4d,
+            coords_flat=pts_4d,
+            coords_reconstructed=pts_4d,
+            reject_planar_crossings=True,
+        )
         self.assertEqual(res_4d["planar_crossing_artifacts"], 0)
         self.assertEqual(res_4d["collapsed_pairs"], 0)
+        self.assertEqual(res_4d["rel_l2"], 0.0)
         self.assertEqual(res_4d["verdict"], "PASS_ROUNDTRIP")
         self.assertEqual(res_4d["belnap"], "10")
 

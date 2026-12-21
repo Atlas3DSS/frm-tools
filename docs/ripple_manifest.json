@@ -2,6 +2,7 @@
   "certifies_zero_unknowns": false,
   "changed_atomics": [
     "belnap",
+    "graph_peel",
     "holes",
     "integrity",
     "polytope",
@@ -67,6 +68,7 @@
     {
       "affected_atomics": [
         "belnap",
+        "graph_peel",
         "holes",
         "integrity",
         "quotient",
@@ -76,6 +78,7 @@
       "belnap_trigger": "10",
       "depends_on_atomics": [
         "belnap",
+        "graph_peel",
         "holes",
         "integrity",
         "quotient",
@@ -83,6 +86,7 @@
       ],
       "depends_on_functionals": [
         "belnap_ledger",
+        "flat_projection_gate",
         "review_budget",
         "ripple_plan",
         "self_audit"
@@ -141,6 +145,7 @@
     {
       "affected_atomics": [
         "belnap",
+        "graph_peel",
         "holes",
         "integrity",
         "simplex",
@@ -150,6 +155,7 @@
       "belnap_trigger": "10",
       "depends_on_atomics": [
         "belnap",
+        "graph_peel",
         "holes",
         "integrity",
         "simplex",
@@ -167,6 +173,7 @@
     },
     {
       "affected_atomics": [
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
@@ -174,11 +181,13 @@
       "belnap_label": "VERIFIED",
       "belnap_trigger": "10",
       "depends_on_atomics": [
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
       ],
       "depends_on_functionals": [
+        "flat_projection_gate",
         "review_budget",
         "ripple_plan"
       ],
@@ -190,6 +199,7 @@
     },
     {
       "affected_atomics": [
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
@@ -197,11 +207,13 @@
       "belnap_label": "VERIFIED",
       "belnap_trigger": "10",
       "depends_on_atomics": [
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
       ],
       "depends_on_functionals": [
+        "flat_projection_gate",
         "review_budget",
         "ripple_plan"
       ],
@@ -213,6 +225,7 @@
     },
     {
       "affected_atomics": [
+        "graph_peel",
         "integrity",
         "polytope",
         "statistics"
@@ -220,6 +233,7 @@
       "belnap_label": "VERIFIED",
       "belnap_trigger": "10",
       "depends_on_atomics": [
+        "graph_peel",
         "integrity",
         "polytope",
         "statistics"
@@ -287,6 +301,7 @@
     {
       "affected_atomics": [
         "belnap",
+        "graph_peel",
         "holes",
         "integrity",
         "quotient",
@@ -296,6 +311,7 @@
       "belnap_trigger": "10",
       "depends_on_atomics": [
         "belnap",
+        "graph_peel",
         "holes",
         "integrity",
         "quotient",
@@ -303,6 +319,7 @@
       ],
       "depends_on_functionals": [
         "belnap_ledger",
+        "flat_projection_gate",
         "review_budget",
         "ripple_plan",
         "self_audit"
@@ -363,6 +380,7 @@
     {
       "affected_atomics": [
         "belnap",
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
@@ -371,11 +389,13 @@
       "belnap_trigger": "10",
       "depends_on_atomics": [
         "belnap",
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
       ],
       "depends_on_functionals": [
+        "flat_projection_gate",
         "review_budget",
         "ripple_plan",
         "self_audit"
@@ -413,6 +433,7 @@
     },
     {
       "affected_atomics": [
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
@@ -420,11 +441,13 @@
       "belnap_label": "VERIFIED",
       "belnap_trigger": "10",
       "depends_on_atomics": [
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
       ],
       "depends_on_functionals": [
+        "flat_projection_gate",
         "review_budget",
         "ripple_plan"
       ],
@@ -459,6 +482,7 @@
     },
     {
       "affected_atomics": [
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
@@ -466,11 +490,13 @@
       "belnap_label": "VERIFIED",
       "belnap_trigger": "10",
       "depends_on_atomics": [
+        "graph_peel",
         "integrity",
         "quotient",
         "statistics"
       ],
       "depends_on_functionals": [
+        "flat_projection_gate",
         "review_budget",
         "ripple_plan"
       ],
@@ -482,10 +508,43 @@
     }
   ],
   "early_cutoff_count": 0,
-  "manifest_sha256": "84ef88d18f18e83551a0ce7413846c090a80634febed39f5bcb4d0f36c7916a5",
+  "manifest_sha256": "d1d25e4d75387fec717d0c7eb6e46935ce04a566c8757730b795d8b3ef1ee45b",
   "schema": "frm_ripple_manifest/v1",
   "source_ecosystem": "ECOSYSTEM.md",
   "source_ecosystem_sha256": "bf799606290a36d414a8b0bc8e6659d22048952847290ef9f95142f0d3064845",
   "spawn_count": 19,
+  "structural_diagnostics": {
+    "largest_stalled_block": [
+      "Atlas3DSS/gutenbergs-slide-deck",
+      "Atlas3DSS/gutenbergs-manifold",
+      "Atlas3DSS/era-02-axial-classical",
+      "Atlas3DSS/era-04-gutenberg-print-horizon"
+    ],
+    "mirror_twin_pairs": [
+      [
+        "Atlas3DSS/unlv-masters-thesis",
+        "Atlas3DSS/ferm-falsified-bundles"
+      ],
+      [
+        "ATOMIC:integrity",
+        "ATOMIC:statistics"
+      ],
+      [
+        "Atlas3DSS/quotient-manifold-bridges",
+        "Atlas3DSS/enclosure-bullshit-tunnel"
+      ],
+      [
+        "Atlas3DSS/meredith-entropy-spec-draft",
+        "Atlas3DSS/monkey-fleas"
+      ],
+      [
+        "Atlas3DSS/sliding-window-kv-radon-nikodym",
+        "Atlas3DSS/platos-toolkit"
+      ]
+    ],
+    "peel_ratio": 0.0,
+    "peel_worthwhile": false,
+    "stall_ratio": 0.5
+  },
   "total_derivatives": 19
 }
