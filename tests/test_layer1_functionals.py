@@ -135,7 +135,7 @@ class TestSelfAuditAndRipplePlanFunctionals(unittest.TestCase):
         self.assertEqual(rep["layer0_purity_violations"], [])
         self.assertEqual(rep["layer1_purity_violations"], [])
         self.assertEqual(rep["hygiene_findings"], [])
-        self.assertEqual(rep["counts"]["l0_atomic_modules"], 8)
+        self.assertEqual(rep["counts"]["l0_atomic_modules"], 9)
         self.assertEqual(rep["counts"]["l1_functional_modules"], 6)
         self.assertEqual(rep["strata"]["l0"]["stratum_over_8"], 0)
         self.assertEqual(rep["strata"]["l1"]["stratum_over_8"], 0)

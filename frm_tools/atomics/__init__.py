@@ -4,10 +4,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from . import belnap, holes, integrity, polytope, quotient, simplex, statistics, wald
+from . import belnap, graph_peel, holes, integrity, polytope, quotient, simplex, statistics, wald
 
 ATOMIC_MODULES: dict[str, Any] = {
     "belnap": belnap,
+    "graph_peel": graph_peel,
     "holes": holes,
     "integrity": integrity,
     "polytope": polytope,
@@ -52,6 +53,7 @@ __all__ = [
     "ATOMIC_MODULES",
     "belnap",
     "get_atomic",
+    "graph_peel",
     "holes",
     "integrity",
     "list_atomics",

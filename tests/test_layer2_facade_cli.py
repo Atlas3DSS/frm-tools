@@ -40,7 +40,7 @@ class TestLayer2FacadeAndCli(unittest.TestCase):
     def test_cli_list_inspect_and_invoke(self) -> None:
         rc, rep = _run_cli(["list-atomics"])
         self.assertEqual(rc, 0)
-        self.assertEqual(rep["module_count"], 8)
+        self.assertEqual(rep["module_count"], 9)
         self.assertGreaterEqual(rep["atomic_count"], 40)
 
         rc_f, rep_f = _run_cli(["list-functionals"])
