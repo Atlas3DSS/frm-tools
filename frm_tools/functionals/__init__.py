@@ -1,10 +1,19 @@
 """Layer 1: Higher-order FRM functionals composed strictly from Layer 0 atomics."""
 from __future__ import annotations
 
-from . import belnap_ledger, polytope_filter, review_budget, ripple_plan, self_audit, sequential_test
+from . import (
+    belnap_ledger,
+    flat_projection_gate,
+    polytope_filter,
+    review_budget,
+    ripple_plan,
+    self_audit,
+    sequential_test,
+)
 
 FUNCTIONAL_MODULES = {
     "belnap_ledger": belnap_ledger,
+    "flat_projection_gate": flat_projection_gate,
     "polytope_filter": polytope_filter,
     "review_budget": review_budget,
     "ripple_plan": ripple_plan,
@@ -29,6 +38,7 @@ def list_functionals() -> dict[str, list[str]]:
 __all__ = [
     "FUNCTIONAL_MODULES",
     "belnap_ledger",
+    "flat_projection_gate",
     "list_functionals",
     "polytope_filter",
     "review_budget",

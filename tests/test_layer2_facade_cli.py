@@ -45,7 +45,7 @@ class TestLayer2FacadeAndCli(unittest.TestCase):
 
         rc_f, rep_f = _run_cli(["list-functionals"])
         self.assertEqual(rc_f, 0)
-        self.assertEqual(rep_f["module_count"], 6)
+        self.assertEqual(rep_f["module_count"], 7)
 
         rc_i, rep_i = _run_cli(["inspect-atomic", "belnap.belnap_join"])
         self.assertEqual(rc_i, 0)
