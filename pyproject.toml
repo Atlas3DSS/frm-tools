@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "frm-tools"
-version = "0.3.0"
-description = "Zero-dependency Python tools for deterministic, fail-closed experiment gating, statistical evaluation, review budgets, and typed primitives ratcheting."
+version = "0.4.0"
+description = "Zero-dependency Python tools for deterministic, fail-closed experiment gating, statistical evaluation, review budgets, typed primitives ratcheting, and 3-layer FRM atomics."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -16,6 +16,7 @@ frm-ratchet = "frm_ratchet:main"
 frm-experiment-gate = "frm_experiment_gate:main"
 frm-review-budget = "frm_review_budget:main"
 frm-primitives = "frm_primitives:main"
+frm-tools = "frm_tools.cli:main"
 
 [tool.setuptools]
 py-modules = [
@@ -23,4 +24,9 @@ py-modules = [
     "frm_primitives",
     "frm_ratchet",
     "frm_review_budget",
+]
+packages = [
+    "frm_tools",
+    "frm_tools.atomics",
+    "frm_tools.functionals",
 ]

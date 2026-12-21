@@ -1,0 +1,491 @@
+{
+  "certifies_zero_unknowns": false,
+  "changed_atomics": [
+    "belnap",
+    "holes",
+    "integrity",
+    "polytope",
+    "quotient",
+    "simplex",
+    "statistics",
+    "wald"
+  ],
+  "derivatives": [
+    {
+      "affected_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "belnap_ledger",
+        "review_budget"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/unlv-masters-thesis",
+      "section": "Thesis Hub & Experiment Navigator",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/unlv-masters-thesis"
+    },
+    {
+      "affected_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "polytope",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "polytope",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "belnap_ledger",
+        "polytope_filter",
+        "review_budget"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/frm-experiment-viewer",
+      "section": "Thesis Hub & Experiment Navigator",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/frm-experiment-viewer"
+    },
+    {
+      "affected_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "belnap_ledger",
+        "review_budget",
+        "ripple_plan",
+        "self_audit"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/quotient-manifold-bridges",
+      "section": "Thesis Hub & Experiment Navigator",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/quotient-manifold-bridges"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "statistics",
+        "wald"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "statistics",
+        "wald"
+      ],
+      "depends_on_functionals": [
+        "review_budget",
+        "sequential_test"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/meredith-entropy-spec-draft",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/meredith-entropy-spec-draft"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "simplex",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "simplex",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "review_budget"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/sliding-window-kv-radon-nikodym",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/sliding-window-kv-radon-nikodym"
+    },
+    {
+      "affected_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "simplex",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "simplex",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "belnap_ledger",
+        "review_budget"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/local-tangent-procrustes-hub",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/local-tangent-procrustes-hub"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "review_budget",
+        "ripple_plan"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/gutenbergs-slide-deck",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/gutenbergs-slide-deck"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "review_budget",
+        "ripple_plan"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/gutenbergs-manifold",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/gutenbergs-manifold"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "polytope",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "polytope",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "polytope_filter",
+        "review_budget"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/atlas-nogood-hypergraph",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/atlas-nogood-hypergraph"
+    },
+    {
+      "affected_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "simplex",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "simplex",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "belnap_ledger",
+        "review_budget"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/atlas-sacred-wuu-kv-falsifier",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/atlas-sacred-wuu-kv-falsifier"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "statistics",
+        "wald"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "statistics",
+        "wald"
+      ],
+      "depends_on_functionals": [
+        "review_budget",
+        "sequential_test"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/monkey-fleas",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/monkey-fleas"
+    },
+    {
+      "affected_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "belnap_ledger",
+        "review_budget",
+        "ripple_plan",
+        "self_audit"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/enclosure-bullshit-tunnel",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/enclosure-bullshit-tunnel"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "simplex",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "simplex",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "review_budget"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/platos-toolkit",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/platos-toolkit"
+    },
+    {
+      "affected_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "belnap",
+        "holes",
+        "integrity",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "belnap_ledger",
+        "review_budget"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/ferm-falsified-bundles",
+      "section": "Atomic Live-Silicon Spin-Out Primitives",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/ferm-falsified-bundles"
+    },
+    {
+      "affected_atomics": [
+        "belnap",
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "belnap",
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "review_budget",
+        "ripple_plan",
+        "self_audit"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/platos-kaleidoscope",
+      "section": "Four-Era Human Text Strata & Kaleidoscope Sparse Prior",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/platos-kaleidoscope"
+    },
+    {
+      "affected_atomics": [
+        "holes",
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "holes",
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "review_budget",
+        "ripple_plan"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/era-01-cuneiform-bronze",
+      "section": "Four-Era Human Text Strata & Kaleidoscope Sparse Prior",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/era-01-cuneiform-bronze"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "review_budget",
+        "ripple_plan"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/era-02-axial-classical",
+      "section": "Four-Era Human Text Strata & Kaleidoscope Sparse Prior",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/era-02-axial-classical"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "review_budget",
+        "ripple_plan"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/era-03-manuscript-codex",
+      "section": "Four-Era Human Text Strata & Kaleidoscope Sparse Prior",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/era-03-manuscript-codex"
+    },
+    {
+      "affected_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "belnap_label": "VERIFIED",
+      "belnap_trigger": "10",
+      "depends_on_atomics": [
+        "integrity",
+        "quotient",
+        "statistics"
+      ],
+      "depends_on_functionals": [
+        "review_budget",
+        "ripple_plan"
+      ],
+      "early_cutoff": false,
+      "repo": "Atlas3DSS/era-04-gutenberg-print-horizon",
+      "section": "Four-Era Human Text Strata & Kaleidoscope Sparse Prior",
+      "spawn_ripple_agent": true,
+      "url": "https://github.com/Atlas3DSS/era-04-gutenberg-print-horizon"
+    }
+  ],
+  "early_cutoff_count": 0,
+  "manifest_sha256": "84ef88d18f18e83551a0ce7413846c090a80634febed39f5bcb4d0f36c7916a5",
+  "schema": "frm_ripple_manifest/v1",
+  "source_ecosystem": "ECOSYSTEM.md",
+  "source_ecosystem_sha256": "bf799606290a36d414a8b0bc8e6659d22048952847290ef9f95142f0d3064845",
+  "spawn_count": 19,
+  "total_derivatives": 19
+}

@@ -6,6 +6,7 @@ Authoritative files in this repository:
 - [frm_experiment_gate.py](frm_experiment_gate.py) and [test_frm_experiment_gate.py](test_frm_experiment_gate.py)
 - [frm_review_budget.py](frm_review_budget.py) and [test_frm_review_budget.py](test_frm_review_budget.py)
 - [frm_primitives.py](frm_primitives.py) and [test_frm_primitives.py](test_frm_primitives.py)
+- [frm_tools/](frm_tools/__init__.py) (`atomics/`, `functionals/`, `facade.py`, `cli.py`) and [T0_TO_T1_ATOMIC_DECOMPOSITION.md](docs/T0_TO_T1_ATOMIC_DECOMPOSITION.md)
 - [SCHEMA.json](primitives/SCHEMA.json), [INDEX.md](primitives/INDEX.md), and [composed_ngrams.jsonl](primitives/ngrams/composed_ngrams.jsonl)
 - [README.md](README.md), [CENTAUR.md](CENTAUR.md), [ECOSYSTEM.md](ECOSYSTEM.md), [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md), [LICENSE](LICENSE), and [SHA256SUMS.txt](SHA256SUMS.txt)
 
@@ -91,14 +92,28 @@ CLI subcommands:
 6. `render-index [--root DIR]`
 7. `export-topo-fragment --out FILE [--root DIR] [--created-utc ISO]`
 
-## 6. Verification Commands
+## 6. Three-Layer `frm_tools` Package and CLI (`t=1`)
 
-Verified baseline (`b4d012c`, license `LicenseRef-Apache-2.0-WITH-MITNC-1.0` in [LICENSE](LICENSE)): `145` unit tests, `28` hashed files (`29` tracked total), `52` verified primitives, and `16` verified N-grams.
+Deterministic 3-layer decomposition preserving 100% backward compatibility with the four standalone `t=0` modules:
+
+- **Layer 0 (`frm_tools/atomics/`):** `8` pure-stdlib modules (`belnap`, `holes`, `integrity`, `polytope`, `quotient`, `simplex`, `statistics`, `wald`), `48` exported callables.
+- **Layer 1 (`frm_tools/functionals/`):** `6` explicit compositions (`belnap_ledger`, `polytope_filter`, `review_budget`, `ripple_plan`, `self_audit`, `sequential_test`), `13` exported callables.
+- **Layer 2 (`frm_tools/facade.py`, `frm_tools/cli.py`):** unified imports plus CLI (`python3 -B -m frm_tools` or `frm-tools`; exit `0` pass, `2` fail-closed):
+  1. `list-atomics [--module MODULE]`
+  2. `list-functionals [--module MODULE]`
+  3. `inspect-atomic MODULE.FUNC`
+  4. `invoke MODULE.FUNC [--args JSON_ARRAY] [--kwargs JSON_OBJECT]`
+  5. `self-audit [--root DIR]`
+  6. `ripple-plan [--root DIR] [--changed-atomics a,b,...] [--out FILE]`
+
+## 7. Verification Commands
 
 ```bash
 python3 -B -W error frm_review_budget.py check-repo-tiers . --max-front-words 400 --require-caveat
 python3 -B -W error frm_primitives.py validate --root .
+python3 -B -W error -m frm_tools self-audit --root .
 python3 -B -W error -m unittest discover -s . -p 'test_*.py' -v
+python3 -B -W error -m unittest discover -s tests -p 'test_*.py' -v
 sha256sum --strict -c SHA256SUMS.txt
 ```
 
